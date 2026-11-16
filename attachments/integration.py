@@ -28,7 +28,9 @@ from attachments.policy import (
     is_inline_fallback_eligible,
 )
 from browser.providers.factory import UnsupportedAttachmentProvider, create_attachment_provider
-from files.references import FILE_REFERENCE_PATTERN, FileReferenceDetector
+from files.references import FileReferenceDetector
+from files.safe_paths import prepare_target
+from attachments.eligibility import _plain_path
 
 
 _REFERENCE_RE = re.compile(r"^\s*(\d+)\s*/\s*(.+?)\s*$")
@@ -218,6 +220,7 @@ def _collect_bulk_files(
     relative_directory: str,
     skipped_reasons: dict[str, int],
     excluded_references: list[ExcludedReference] | None = None,
+    eligibility_policy=None,
 ) -> list[tuple[Path, FileKind, str]]:
     """Collect the full eligible inventory before request-wide preflight."""
     workspace_root = _workspace_root(workspace_manager, workspace_id)
@@ -233,7 +236,10 @@ def _collect_bulk_files(
     if not collection_root.exists() or not collection_root.is_dir():
         raise ValueError(f"Bulk file selection is not a directory: <{workspace_id}/{scope_path or 'all'}>.")
     scope_parts = collection_root.relative_to(workspace_root).parts
-    if any(part.casefold() in EXCLUDED_DIRECTORY_NAMES for part in scope_parts):
+    scope_reason = eligibility_policy.exclusion_reason(collection_root, is_directory=True) if eligibility_policy else None
+    if scope_reason:
+        raise ValueError(f"Bulk selection is excluded: {scope_reason}.")
+    if eligibility_policy is None and any(part.casefold() in EXCLUDED_DIRECTORY_NAMES for part in scope_parts):
         raise ValueError("Bulk selection points inside a generated/private directory that is excluded by policy.")
 
     def exclude(path: Path, reason: str, *, directory: bool = False) -> None:
@@ -254,18 +260,24 @@ def _collect_bulk_files(
             exclude(collection_root, f"directory traversal failed ({type(error).__name__})", directory=True)
 
     collected: list[tuple[Path, FileKind, str]] = []
+    scanned_entries = 0
     for current, directory_names, filenames in os.walk(
         collection_root, topdown=True, followlinks=False, onerror=traversal_error
     ):
         current_path = Path(current)
+        scanned_entries += len(directory_names) + len(filenames)
+        if len(current_path.relative_to(collection_root).parts) > 64 or scanned_entries > 100_000:
+            raise ValueError("Bulk traversal exceeds the safe depth/inventory bound. Narrow the selected folder; no files were uploaded.")
         filtered_dirs: list[str] = []
         for name in sorted(directory_names, key=lambda item: (item.casefold(), item)):
             child = current_path / name
-            if name.casefold() in EXCLUDED_DIRECTORY_NAMES:
-                exclude(child, "generated/private directory (entire directory excluded)", directory=True)
-                continue
-            if child.is_symlink():
-                exclude(child, "symbolic link (entire directory excluded)", directory=True)
+            try:
+                _plain_path(child, directory=True)
+                directory_reason = eligibility_policy.exclusion_reason(child, is_directory=True) if eligibility_policy else ("generated/private directory (entire directory excluded)" if name.casefold() in EXCLUDED_DIRECTORY_NAMES else None)
+            except (OSError, ValueError):
+                directory_reason = "redirected or inaccessible directory (entire directory excluded)"
+            if directory_reason:
+                exclude(child, directory_reason, directory=True)
                 continue
             filtered_dirs.append(name)
         directory_names[:] = filtered_dirs
@@ -281,7 +293,7 @@ def _collect_bulk_files(
             except (OSError, ValueError):
                 exclude(path, "path outside workspace or inaccessible")
                 continue
-            reason = exclusion_reason(resolved, root=workspace_root)
+            reason = eligibility_policy.exclusion_reason(path) if eligibility_policy else exclusion_reason(resolved, root=workspace_root)
             if reason:
                 exclude(path, reason)
                 continue
@@ -330,6 +342,7 @@ def plan_referenced_files(
     edit_mode: bool = False,
     force_attachments: bool | None = None,
     trusted_memory_paths: Sequence[Path] = (),
+    eligibility_policy=None,
 ) -> AttachmentPlan:
     """Resolve and vet references; upload-first even in structured edit mode.
 
@@ -365,7 +378,7 @@ def plan_referenced_files(
             has_bulk = True
             scope = re.sub(r"(?:^|/)all/?$", "", relative, flags=re.IGNORECASE).strip("/")
             expanded = _collect_bulk_files(
-                workspace_manager, workspace_id, scope, skipped_reasons, excluded_references
+                workspace_manager, workspace_id, scope, skipped_reasons, excluded_references, eligibility_policy
             )
             if edit_mode and expanded:
                 raise ValueError(
@@ -382,19 +395,29 @@ def plan_referenced_files(
                     path_chars[path] = char_count
             continue
 
-        path = workspace_manager.resolve_path(key).expanduser().resolve()
+        # Preserve the raw reference until containment/reparse validation has run.
+        target_manager = workspace_manager
+        if not callable(getattr(workspace_manager, "list_directories", None)):
+            from types import SimpleNamespace
+            known_root = _workspace_root(workspace_manager, workspace_id)
+            target_manager = SimpleNamespace(list_directories=lambda: [{"id": workspace_id, "path": str(known_root)}])
+        try:
+            path = prepare_target(target_manager, key).path
+        except FileNotFoundError as error:
+            raise FileNotFoundError(f"Referenced file does not exist: <{key}>") from error
         if not path.exists():
             raise FileNotFoundError(f"Referenced file does not exist: <{key}>")
         if not path.is_file():
             raise ValueError(f"<{key}> is not a file. Use <workspace_id/folder/all> for a directory selection.")
         kind = classify_file(path)
         workspace_root = _workspace_root(workspace_manager, workspace_id)
-        reason = exclusion_reason(path, root=workspace_root)
+        reason = (eligibility_policy.exclusion_reason(path, memory=path in trusted_memory, notebook=True)
+                  if eligibility_policy else exclusion_reason(path, root=workspace_root))
         # Only documents already validated by the active project's memory
         # registry may bypass the .ai/local-state directory exclusion. Sensitive
         # filenames and other safety exclusions remain authoritative.
         if (
-            path in trusted_memory and kind == FileKind.TEXT
+            eligibility_policy is None and path in trusted_memory and kind == FileKind.TEXT
             and path.suffix.casefold() == ".md"
             and reason == "file is inside a generated, private, or local-state directory"
         ):
@@ -809,49 +832,6 @@ def upload_and_confirm(
     )
 
 
-def _rewrite_prompt_references(
-    original_prompt: str,
-    plan: AttachmentPlan,
-    attached_paths: Sequence[str | Path],
-    inline_paths: Sequence[str | Path],
-    omitted_paths: Sequence[str | Path],
-    report: UploadReport | None,
-) -> str:
-    attached = {Path(path).expanduser().resolve() for path in attached_paths}
-    inline = {Path(path).expanduser().resolve() for path in inline_paths}
-    omitted = {Path(path).expanduser().resolve() for path in omitted_paths}
-    refs_by_source: dict[str, list[ResolvedFileReference]] = {}
-    for reference in plan.references:
-        refs_by_source.setdefault(reference.source_reference, []).append(reference)
-
-    def replacement(match: re.Match[str]) -> str:
-        raw = match.group(1).strip()
-        try:
-            workspace_id, relative = _split_reference_payload(raw)
-        except ValueError:
-            return match.group(0)
-        key = _normalize_reference(workspace_id, relative)
-        source = plan.source_references.get(key)
-        refs = refs_by_source.get(key, [])
-        if source and source.is_bulk:
-            if not refs:
-                return f"the empty eligible-file selection from workspace reference {source.display_reference}"
-            return f"the eligible files selected from workspace reference {source.display_reference}"
-        if not refs:
-            return f"[file reference {key} was not resolved and is unavailable]"
-        reference = refs[0]
-        path = reference.path
-        if path in attached:
-            return f'attached file "{path.name}"'
-        if path in inline:
-            return f'inline file "{path.name}" (contents included below)'
-        if path in omitted or path not in attached | inline:
-            return f'[file "{path.name}" was not delivered and is unavailable to this request]'
-        return match.group(0)
-
-    return FILE_REFERENCE_PATTERN.sub(replacement, original_prompt).strip()
-
-
 def build_delivery_prompt(
     original_prompt: str,
     plan: AttachmentPlan,
@@ -861,8 +841,12 @@ def build_delivery_prompt(
     omitted_paths: Sequence[str | Path] = (),
     report: UploadReport | None = None,
     display_filenames: dict[Path, str] | None = None,
+    archive_members: dict[Path, str] | None = None,
+    archive_filename: str | None = None,
+    memory_paths: dict[Path, str] | None = None,
+    include_memory: bool = False,
 ) -> str:
-    """Rewrite reference markers and accurately describe delivered file context."""
+    """Preserve request meaning and format the verified delivery once."""
     attached = list(dict.fromkeys(Path(path).expanduser().resolve() for path in attached_paths))
     inline = list(dict.fromkeys(Path(path).expanduser().resolve() for path in inline_paths))
     omitted = list(dict.fromkeys(Path(path).expanduser().resolve() for path in omitted_paths))
@@ -876,80 +860,18 @@ def build_delivery_prompt(
         attached = [path for path in attached if path not in unverified]
         omitted = list(dict.fromkeys(omitted + unverified))
     delivered = set(attached) | set(inline)
+    memory_paths = {Path(p).resolve(): label for p, label in (memory_paths or {}).items()}
     omitted = list(dict.fromkeys(
         [path for path in omitted if path not in delivered]
-        + [Path(path).resolve() for path in plan.paths if Path(path).resolve() not in delivered]
+        + [Path(path).resolve() for path in [*plan.paths, *memory_paths] if Path(path).resolve() not in delivered]
     ))
-    rewritten = _rewrite_prompt_references(original_prompt, plan, attached, inline, omitted, report)
-
-    sections: list[str] = []
-    reference_by_path: dict[Path, str] = {}
-    for reference in plan.references:
-        reference_by_path.setdefault(reference.path.resolve(), reference.raw_reference)
-
-    if attached:
-        attached_lines: list[str] = []
-        for path in attached:
-            record = records_by_path.get(path)
-            method = record.verification_method if record else "provider UI verification"
-            if method == "user_confirmed_manual_upload":
-                # Kept for compatibility with older reports; current recovery flow
-                # does not silently convert uncertain files into successes.
-                evidence = "manually confirmed by the user"
-            elif record is not None and record.status == AttachmentStatus.ATTACHED:
-                evidence = "verified in the provider UI"
-            else:
-                evidence = "listed by caller; provider verification evidence unavailable"
-            display_ref = reference_by_path.get(path, path.name)
-            displayed = (display_filenames or {}).get(path, path.name)
-            attached_lines.append(f"- `{display_ref}` ({evidence}; filename: `{displayed}`)")
-        sections.append(
-            "FILES ATTACHED TO THIS CHAT\n"
-            "============================\n"
-            "Use only these actual browser attachments as attached-file sources. Do not try to access the user's local filesystem.\n"
-            + "\n".join(attached_lines)
-        )
-    if inline:
-        sections.append(
-            "FILES INCLUDED INLINE\n"
-            "=====================\n"
-            "The complete selected text/source contents for these files are included in the PROJECT FILES section below:\n"
-            + "\n".join(
-                f"- `{reference_by_path.get(path, path.name)}` (filename: `{path.name}`)"
-                for path in inline
-            )
-        )
-    if omitted:
-        sections.append(
-            "FILES NOT DELIVERED\n"
-            "===================\n"
-            "These selected files are unavailable to this request. Do not infer or claim to have read them:\n"
-            + "\n".join(
-                f"- `{reference_by_path.get(path, path.name)}` (filename: `{path.name}`; "
-                + (
-                    f"{records_by_path[path].status.value}: {records_by_path[path].message or 'no verified delivery'}"
-                    if path in records_by_path else "no verified delivery; omitted from this request"
-                ) + ")"
-                for path in omitted
-            )
-        )
-    if plan.excluded_references:
-        sections.append(
-            "FILES EXCLUDED BY SELECTION POLICY\n"
-            "==================================\n"
-            + "\n".join(
-                f"- `{item.reference}`: {item.reason}" for item in plan.excluded_references
-            )
-        )
-    if plan.is_bulk_reference:
-        sections.append(
-            "BULK SELECTION POLICY\n"
-            "=====================\n"
-            "Bulk references expand only to eligible files within the configured workspace. Sensitive, generated, unsupported, binary, and notebook files are not implicitly included."
-        )
-    if sections:
-        rewritten = f"{rewritten}\n\n" + "\n\n".join(sections)
-    return rewritten.strip()
+    archive_members = {Path(path).resolve(): member for path, member in (archive_members or {}).items()}
+    from context.delivery_formatter import format_delivery
+    return format_delivery(
+        original_prompt, plan, attached=attached, inline=inline, omitted=omitted,
+        records=records_by_path, filenames=display_filenames or {}, archive_members=archive_members,
+        archive_filename=archive_filename, memory_paths=memory_paths, include_memory=include_memory,
+    )
 
 
 def build_attachment_prompt(
