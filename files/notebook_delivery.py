@@ -44,6 +44,7 @@ class NotebookPreparationService:
         temporary_directory: Path,
         notice: Callable[[str], None],
         choose: Callable[[str], str] | None = None,
+        force_attachment: bool = False,
     ) -> NotebookDelivery:
         """Prepare delivery using only cell and output questions.
 
@@ -100,7 +101,7 @@ class NotebookPreparationService:
         selected_indices = tuple(sorted(included))
         output_indices = tuple(sorted(outputs))
 
-        if within and not has_media:
+        if within and not has_media and not force_attachment:
             # Even all-cell selections stay inline when comfortably below the
             # threshold; a large notebook or rich media gets a real attachment.
             notice(f"{path.name}: selected notebook context fits inline budget; sending selected cells in the prompt.")
@@ -108,6 +109,9 @@ class NotebookPreparationService:
                 path, reference, None, text, None,
                 selected_indices, output_indices, digest, estimated,
             )
+
+        if force_attachment:
+            notice(f"{path.name}: selected cells will be included in the request ZIP.")
 
         # Preserve the user's selection even if the original notebook is large.
         # The original file is safe to upload only when every cell AND every
