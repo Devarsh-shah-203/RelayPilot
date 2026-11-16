@@ -49,6 +49,12 @@ class EditParser:
         if not isinstance(response, str):
             raise TypeError("Response must be a string.")
 
+        if len(response) > 16 * 1024 * 1024:
+            raise ValueError("Edit response exceeds the 16 MiB protocol limit.")
+        opening = re.search(r"<AI_EDIT\s*>", response, re.IGNORECASE)
+        if opening is not None and response[opening.end():].lstrip().startswith("{"):
+            return self._parse_json_block(response, opening)
+
         ai_edit_match = EDIT_BLOCK_PATTERN.search(response)
         if not ai_edit_match:
             raise ValueError("No <AI_EDIT> block found.")
@@ -58,6 +64,10 @@ class EditParser:
         remainder = response[:ai_edit_match.start()] + response[ai_edit_match.end():]
         if EDIT_BLOCK_PATTERN.search(remainder):
             raise ValueError("Multiple <AI_EDIT> blocks are not allowed.")
+
+        if (len(re.findall(r"<AI_EDIT\s*>", response, re.IGNORECASE)) != 1
+                or len(re.findall(r"</AI_EDIT\s*>", response, re.IGNORECASE)) != 1):
+            raise ValueError("Ambiguous legacy AI_EDIT delimiters; use JSON edit protocol version 2.")
 
         raw_block = self._repair_unambiguous_missing_edit_closers(ai_edit_match.group(1))
         edit_blocks = EDIT_PATTERN.findall(raw_block)
@@ -125,6 +135,79 @@ class EditParser:
 
         return parsed_edits
 
+
+
+    @staticmethod
+    def _json_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON edit field: {key}.")
+            result[key] = value
+        return result
+
+    def _parse_json_block(self, response, opening):
+        """Decode JSON before looking for the end marker, including literal tags."""
+        offset = opening.end()
+        while offset < len(response) and response[offset].isspace():
+            offset += 1
+        try:
+            payload, end = __import__("json").JSONDecoder(
+                object_pairs_hook=self._json_object,
+                parse_constant=lambda value: (_ for _ in ()).throw(
+                    ValueError(f"Invalid JSON constant: {value}.")
+                ),
+            ).raw_decode(response, offset)
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"Invalid JSON edit payload: {error}") from error
+        closing = re.match(r"\s*</AI_EDIT\s*>", response[end:], re.IGNORECASE)
+        if closing is None:
+            raise ValueError("JSON edit payload must be followed by </AI_EDIT>.")
+        remainder = response[:opening.start()] + response[end + closing.end():]
+        if re.search(r"</?AI_EDIT\s*>", remainder, re.IGNORECASE):
+            raise ValueError("Multiple or malformed <AI_EDIT> blocks are not allowed.")
+        if not isinstance(payload, dict) or set(payload) != {"version", "edits"}:
+            raise ValueError("JSON edit payload requires exactly version and edits.")
+        if type(payload["version"]) is not int or payload["version"] != 2:
+            raise ValueError("Unsupported JSON edit protocol version; expected 2.")
+        entries = payload["edits"]
+        if not isinstance(entries, list) or not entries or len(entries) > 1000:
+            raise ValueError("JSON edits must be a non-empty array with at most 1000 operations.")
+        parsed = []
+        required = {"operation", "file", "match", "content", "reason"}
+        optional = {"cell_index", "cell_type", "position"}
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not required <= set(entry) or set(entry) - required - optional:
+                raise ValueError(f"Edit {index}: invalid or missing JSON fields.")
+            for field in required:
+                if not isinstance(entry[field], str) or "\x00" in entry[field]:
+                    raise ValueError(f"Edit {index}: {field} must be a string without NUL.")
+            operation = entry["operation"].strip().lower()
+            file = entry["file"].strip()
+            reason = entry["reason"].strip()
+            if operation not in ALLOWED_OPERATIONS:
+                raise ValueError(f"Edit {index}: unsupported operation '{operation}'.")
+            if not file or not reason:
+                raise ValueError(f"Edit {index}: file and reason must not be empty.")
+            cell_index = entry.get("cell_index")
+            if "cell_index" in entry and (type(cell_index) is not int or cell_index < 0):
+                raise ValueError(f"Edit {index}: cell_index must be a zero-based non-negative integer.")
+            for field in ("cell_type", "position"):
+                if field in entry and not isinstance(entry[field], str):
+                    raise ValueError(f"Edit {index}: {field} must be a string.")
+            cell_type = entry.get("cell_type")
+            position = entry.get("position")
+            self._validate_operation_metadata(
+                index=index, operation=operation, cell_index=cell_index,
+                cell_type=cell_type, position=position,
+            )
+            # JSON strings contain exact source data. Never strip a fence from
+            # a Markdown file/cell whose actual content happens to be fenced.
+            parsed.append(FileEdit(
+                operation, file, entry["match"], entry["content"], reason,
+                cell_index, cell_type, position,
+            ))
+        return parsed
 
     @staticmethod
     def _repair_unambiguous_missing_edit_closers(raw_block: str) -> str:
@@ -211,6 +294,14 @@ class EditParser:
             rf"<{re.escape(section_name)}\s*>(.*?)</{re.escape(section_name)}\s*>",
             re.DOTALL | re.IGNORECASE,
         )
+        # Legacy sections cannot safely contain their own delimiters. Reject
+        # ambiguity instead of accepting the first regex match and truncating.
+        opening_count = len(re.findall(rf"<{re.escape(section_name)}\s*>", block, re.IGNORECASE))
+        closing_count = len(re.findall(rf"</{re.escape(section_name)}\s*>", block, re.IGNORECASE))
+        if opening_count != 1 or closing_count != 1:
+            raise ValueError(
+                f"Edit {index}: ambiguous legacy <{section_name}> delimiter; use JSON edit protocol version 2."
+            )
         matches = list(pattern.finditer(block))
         if len(matches) != 1:
             raise ValueError(f"Edit {index}: expected exactly one <{section_name}> section.")
