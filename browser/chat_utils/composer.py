@@ -20,13 +20,23 @@ logger = logging.getLogger(__name__)
 class ComposerMixin:
     """Page discovery, composer interaction, insertion and submit-control logic."""
 
-    def _find_chat_page(self) -> Optional[Page]:
-        """Choose the open page with the strongest editable-composer signal.
+    @staticmethod
+    def _page_attention(page: Page) -> tuple[bool, bool]:
+        """Read tab attention without activating or changing the user's pages."""
+        try:
+            state = page.evaluate(
+                "() => ({focused: document.hasFocus(), visible: document.visibilityState === 'visible'})"
+            )
+            return state.get("focused") is True, state.get("visible") is True
+        except Exception:
+            return False, False
 
-        URL and page title are intentionally not required. If a chat composer is
-        not available yet (for example, a sign-in page is open), fall back to the
-        most recently opened non-blank page so send_prompt can return a useful
-        readiness error rather than failing during object construction.
+    def _find_chat_page(self) -> Optional[Page]:
+        """Prefer the focused credible composer, then visibility and quality.
+
+        Several Chrome windows can each expose a visible page. Visibility alone
+        does not identify which conversation the user selected. Focus is only a
+        discovery signal: requests never switch pages after staging begins.
         """
         pages: List[Page] = []
         for context in self.browser.contexts:
@@ -36,47 +46,33 @@ class ComposerMixin:
                         pages.append(page)
                 except Exception:
                     continue
-
         if not pages:
             return None
 
         best_page: Optional[Page] = None
-        best_score = float("-inf")
-
+        best_rank = None
         for page in pages:
             try:
-                _locator, score = self._find_composer_on_page(
-                    page, require_ready=False
-                )
-                if score is None:
-                    score = -1000
-                # Prefer a page that already looks like a conversation when
-                # composer quality is otherwise similar.
+                composer, score = self._find_composer_on_page(page, require_ready=False)
+                if composer is None or score is None:
+                    # A visible history/sidebar page must not outrank a real
+                    # composer in another tab just because it has focus.
+                    continue
                 if page.locator(
                     '[role="log"], [role="feed"], article, '
                     '[data-testid*="conversation-turn" i]'
                 ).count():
                     score += 8
-                # Prefer the foreground browser tab when several provider tabs
-                # expose equally plausible composers. This makes the provider
-                # shown by RelayPilot match the tab the user is actually viewing.
-                try:
-                    foreground = page.evaluate(
-                        "document.visibilityState === 'visible'"
-                    )
-                    if foreground:
-                        score += 1000
-                except Exception:
-                    pass
-                if score > best_score:
-                    best_page = page
-                    best_score = score
+                focused, visible = self._page_attention(page)
+                rank = (focused, visible, score)
+                if best_rank is None or rank > best_rank:
+                    best_page, best_rank = page, rank
             except Exception:
                 continue
-
-        if best_page is not None and best_score >= 28:
+        if best_page is not None:
             return best_page
 
+        # Keep sign-in/readiness diagnostics available before a composer mounts.
         for page in reversed(pages):
             try:
                 if page.url and page.url != "about:blank":
