@@ -260,11 +260,13 @@ Memory is stored inside the RelayPilot installation. Its content lives in `Relay
 | --- | --- |
 | `memory` | List registered Markdown memory filenames. |
 | `memory add [name]` | Create and register a file with optional multiline Markdown content; `.md` is added automatically. |
-| `memory renew` | Register new `.ai/*.md` files and report unsupported or missing entries. |
+| `memory renew` | Sync `.ai/*.md`, mark missing entries and reactivate restored files. |
 | `memory refresh [question]` | Include current registered memory once in the next model request, or the supplied question. |
-| `/save` | Preserve the existing validated project-note extraction and append workflow. |
+| `/memory <name>` | Queue one registered memory for the next normal task; `.md` is optional. |
+| `/memory remove <name>` | Type DELETE to confirm physical removal and unregister the memory. |
+| `/save` | Ask the connected model for memory additions, then approve or reject each append. |
 
-Slash-prefixed memory aliases also work. Refresh can be entered before or after `/edit`; local commands leave it pending, and confirmed model submission consumes it. For example:
+Slash-prefixed memory aliases also work. Refresh and selective memory can be entered before or after `/edit`; local commands and `/save` leave them pending, and confirmed normal-task submission consumes them. Refresh supersedes narrower selections. For example:
 
 ```text
 /edit 1
@@ -386,3 +388,20 @@ Keyboard controls:
 In `/edit` mode, the UI does not dump the model's raw `<AI_EDIT>` protocol into the conversation. It validates the proposal, opens a scrollable edit diff for manual approval/rejection, and retains the outcome or validation error in chat history. Review diffs carefully before approving changes.
 
 RelayPilot writes workspace configuration to `.relaypilot/workspace.json`. If you have `.ai-gateway/workspace.json` from an earlier version, it is copied on the first run when the new file does not exist. Workspace IDs are preserved. Do not delete the old file until you have verified the new configuration and made a backup. New attachment settings use `RELAYPILOT_*` names, with existing `AI_GATEWAY_*` settings accepted as fallback aliases. The GitHub repository URL retains its existing name unless you rename the repository on GitHub yourself.
+
+
+## Phase 2.5 attachment and memory settings
+
+After updating, install dependencies with `python -m pip install -r requirements.txt`. The new ignore matcher is `pathspec==0.12.1`.
+
+RelayPilot creates `.pilotignore` beside `main.py` only when absent. Edit it to exclude private/generated paths. It supports gitignore-style globs, `**`, comments and directory rules; negation (`!`) is rejected explicitly. `.pilotignore.example` documents conservative defaults. External workspaces match virtual `workspaces/<id>/<relative-path>` names; memories match `.ai/<name>.md`.
+
+Five or more unique eligible selected files, including registered memory, use one ZIP in `.relaypilot/dump/`. One to four retain ordinary delivery. `RELAYPILOT_BULK_MAX_FILES` (200), `RELAYPILOT_BULK_MAX_BYTES` (100 MiB) and `RELAYPILOT_ZIP_MAX_BYTES` (defaults to the bulk byte cap) still bound the request. Provider limits may be lower.
+
+ZIPs persist through submission and are cleaned after the request, including cancellation/failure. Failed cleanup produces a notice and ownership marker for recovery. Existing arbitrary archives are blocked; internal staging can never be selected through a workspace reference.
+
+Browser attachment verification does not establish model readability. Detectable failures produce a persistent notice. Inspect the browser when upload/submission status is unknown before retrying.
+
+`/save` only writes approved additions to registered, enabled, existing, eligible memory. It preserves pending task-memory selections. Missing entries can be repaired with `memory renew`; removal uses `/memory remove <name>` with destructive confirmation.
+
+See [PHASE2_5_IMPLEMENTATION.md](PHASE2_5_IMPLEMENTATION.md) for architecture and test commands. Live provider ZIP readability remains an environment-specific check.
