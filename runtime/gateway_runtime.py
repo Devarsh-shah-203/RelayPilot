@@ -487,13 +487,18 @@ class GatewayRuntime:
 
         except Exception as error:
             logger.exception("Request %s failed inside GatewayRuntime", request_id)
+            error_code = type(error).__name__
+            error_message = str(error)
+            if isinstance(error, FileNotFoundError) and error_message.startswith("Referenced file does not exist: "):
+                error_code = "FILE_NOT_FOUND"
+                error_message = error_message.removeprefix("Referenced file does not exist: ") + " does not exist. Check the file reference and try again."
             if state_created:
                 # Browser-backed commands already have a request lifecycle; emit
                 # one RequestFailed event rather than a duplicate CommandFailed.
                 self._finish_failed(
                     request_id,
-                    error_code=type(error).__name__,
-                    message=str(error),
+                    error_code=error_code,
+                    message=error_message,
                 )
             elif is_slash_command:
                 # Local slash commands can fail before a browser request state
@@ -502,15 +507,15 @@ class GatewayRuntime:
                     CommandFailed(
                         request_id=request_id,
                         command_id=command.command_id,
-                        error_code=type(error).__name__,
-                        message=str(error),
+                        error_code=error_code,
+                        message=error_message,
                     )
                 )
             else:
                 self._emit(
                     AppNotice(
                         title="Request error",
-                        message=str(error),
+                        message=error_message,
                         severity="error",
                         request_id=request_id,
                     )
