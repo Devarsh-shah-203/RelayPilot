@@ -28,23 +28,8 @@ class FileReferenceDetector:
             # programming-language syntax. Only treat path-shaped payloads as
             # workspace references. A numeric workspace prefix with a slash is
             # considered intentional syntax and receives strict validation.
-            if "/" not in raw_reference:
+            if not re.match(r"^[0-9]+\s*/", raw_reference):
                 continue
-            if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", raw_reference):
-                continue
-            if raw_reference.startswith("/"):
-                # HTML closing tags such as </section> are not file references.
-                continue
-            if re.match(r"^[A-Za-z]:/", raw_reference):
-                # Preserve Windows drive paths in explanatory prompts.
-                continue
-
-            prefix = raw_reference.split("/", 1)[0].strip()
-            if not prefix.isdigit():
-                raise ValueError(
-                    "Invalid workspace file reference. Expected "
-                    "<numeric_workspace_id/relative/path>."
-                )
             references.append(self._parse_reference(raw_reference))
         return references
 
