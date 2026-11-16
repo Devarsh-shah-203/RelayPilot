@@ -101,13 +101,23 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         name="/memory renew", category="memory",
-        description="Register new .ai Markdown files and report unsupported or missing files.",
+        description="Sync .ai Markdown files, mark missing memories and reactivate restored files.",
         usage="memory renew", examples=("memory renew",),
+    ),
+    CommandSpec(
+        name="/memory <name>", category="memory",
+        description="Queue one registered memory for the next normal task; repeat to select more. The .md suffix is optional.",
+        usage="/memory <name>", examples=("/memory architecture", "/memory backend-rules"),
+    ),
+    CommandSpec(
+        name="/memory remove <name>", category="memory",
+        description="After destructive confirmation, delete the memory file and remove its registry entry.",
+        usage="/memory remove <name>", examples=("/memory remove obsolete-notes",),
     ),
     CommandSpec(
         name="/save",
         category="memory",
-        description="Ask the current browser conversation to identify durable project knowledge and save a validated proposal locally.",
+        description="Ask the current browser conversation to propose durable project knowledge. Preview and approve each addition before it is appended.",
         usage="/save",
         examples=("/save",),
         show_in_header=False,
@@ -189,10 +199,13 @@ def render_command_help(
         output("<workspace_id/folder/all>")
         output("  Collect eligible files recursively from that subfolder; each file uses the normal inline/attachment policy.")
         output("  Bulk collection skips generated folders, secrets/local config, unsupported/binary files,")
-        output("  and Jupyter notebooks. Supported images, documents, spreadsheets, and archives may be attached.")
+        output("  and Jupyter notebooks. Pre-existing archives are blocked; images, documents and spreadsheets may be attached.")
         output("  Safety caps: RELAYPILOT_BULK_MAX_FILES (default 200) and RELAYPILOT_BULK_MAX_BYTES (default 100 MiB).")
         output("  Reference a notebook individually (for example <1/notebooks/eda.ipynb>) to select its cells.")
         output("  Explicit eligible references upload first, including small source files and /edit requests.")
+        output("  Five or more eligible distinct files, including selected memory, travel in one temporary ZIP.")
+        output("  .pilotignore in the RelayPilot folder filters all context; generated ZIPs are removed after the request.")
+        output("  A verified ZIP upload does not prove the model can read its members.")
         output("  Configure RELAYPILOT_ATTACHMENT_CHAR_THRESHOLD, RELAYPILOT_ATTACHMENT_SIZE_MB, and RELAYPILOT_INLINE_TOKEN_THRESHOLD.")
         output("  Inline fallback uses complete eligible text/source or approved notebook content, within the shared request budget.")
 
