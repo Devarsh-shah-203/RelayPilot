@@ -1,79 +1,55 @@
-from .manager import MemoryManager
+"""Prepare exact memory previews; writes require a separate explicit approval."""
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from .parser import MemoryParser
+from .registry import MemoryRegistry, MemorySaveResult
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryProposal:
+    relative_path: str
+    content: str
+    existing_content: str
+    purpose: str = ""
+    expected_identity: tuple[int, int] | None = None
+    expected_bytes: bytes | None = None
+    timestamp: str = field(default_factory=lambda: datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"))
+
+    @property
+    def updated_content(self):
+        return self.existing_content + f"\n\n## {self.timestamp}\n\n{self.content}\n"
+
+    @property
+    def file(self):
+        return self.relative_path
 
 
 class MemorySaver:
-    """
-    Converts an LLM memory proposal into safe
-    updates to the local .ai memory files.
-    """
-
-    def __init__(self, project_dir=None):
-        self.manager = MemoryManager(
-            project_dir=project_dir
-        )
-
+    def __init__(self, project_dir=None, *, registry=None):
+        self.registry = registry or MemoryRegistry(project_dir or Path(__file__).resolve().parents[1])
         self.parser = MemoryParser()
 
-    @staticmethod
-    def _normalize_text(text):
-        """
-        Normalize text for duplicate comparison.
+    def prepare(self, response, documents):
+        documents = list(documents)
+        inventory = {document.relative_path: document for document in documents}
+        updates = self.parser.parse(response, allowed_paths=inventory)
+        return [
+            MemoryProposal(update["file"], update["content"],
+                           inventory[update["file"]].content, inventory[update["file"]].purpose,
+                           inventory[update["file"]].file_identity, inventory[update["file"]].raw_bytes)
+            for update in updates
+        ]
 
-        Differences in:
-        - capitalization
-        - extra spaces
-        - newlines
+    def apply(self, proposal, *, approved=False, eligibility=None):
+        if not isinstance(proposal, MemoryProposal):
+            raise TypeError("Expected a validated memory proposal.")
+        return self.registry.append_approved(
+            proposal.relative_path, proposal.content, approved=approved,
+            expected_content=proposal.existing_content, eligibility=eligibility, timestamp=proposal.timestamp,
+            expected_identity=proposal.expected_identity, expected_bytes=proposal.expected_bytes,
+        )
 
-        are ignored.
-        """
-        return " ".join(text.lower().split())
-
-    def _is_duplicate(self, file_name, content):
-        """
-        Check whether the proposed memory content
-        already exists in the corresponding memory file.
-        """
-
-        existing_content = self.manager.read(file_name)
-
-        if not existing_content:
-            return False
-
-        normalized_existing = self._normalize_text(existing_content)
-        normalized_new = self._normalize_text(content)
-
-        return normalized_new in normalized_existing
-
-    def save_from_response(self, response):
-        """
-        Parse a model response and apply all
-        validated memory updates.
-
-        Duplicate updates are skipped.
-
-        Returns:
-            list of saved file paths
-        """
-
-        updates = self.parser.parse(response)
-
-        saved_files = []
-
-        for update in updates:
-
-            file_name = update["file"]
-            content = update["content"]
-
-            # Skip content that already exists.
-            if self._is_duplicate(file_name, content):
-                continue
-
-            path = self.manager.append(
-                file_name,
-                content
-            )
-
-            saved_files.append(path)
-
-        return saved_files
+    def save_from_response(self, response, **_kwargs):
+        # Fail closed for callers left on the old immediate-write API.
+        raise PermissionError("Automatic memory saving is disabled. Prepare proposals and approve each entry first.")
