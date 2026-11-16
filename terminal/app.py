@@ -13,6 +13,7 @@ from textual.widgets import Button, Footer, Static
 from application.contracts import (
     AppNotice,
     AttachmentStatusChanged,
+    ContextDeliveryChanged,
     CancelRequest,
     CommandCompleted,
     CommandFailed,
@@ -23,6 +24,7 @@ from application.contracts import (
     ExecuteCommand,
     HelpRequested,
     MemoryStatusChanged,
+    MemoryProposalStarted,
     RequestCancelled,
     RequestCompleted,
     RequestFailed,
@@ -47,6 +49,8 @@ from terminal.screens.command_palette import CommandPaletteScreen
 from terminal.screens.help import HelpScreen
 from terminal.widgets.composer import PromptComposer, PromptInput
 from terminal.widgets.conversation import ConversationView
+from terminal.widgets.context_review import ContextReview
+from context.delivery_formatter import display_request
 from terminal.widgets.message import ConversationMessage
 from terminal.widgets.edit_review import EditReviewActions, InlineEditReview
 from terminal.widgets.status_bar import StatusBar
@@ -83,8 +87,10 @@ class RelayPilotApp(App[None]):
         self._runtime_shutdown_started = False
         self._edit_mode = False
         self._edit_request_ids: set[str] = set()
+        self._memory_request_ids: set[str] = set()
         self._edit_review_failed_requests: set[str] = set()
         self._user_request_widgets: dict[str, ConversationMessage] = {}
+        self._context_widgets: dict[str, ContextReview] = {}
         self._review_widgets: dict[str, InlineEditReview] = {}
         self._review_request_ids: dict[str, list[str]] = {}
         self._pending_review_id: str | None = None
@@ -163,12 +169,15 @@ class RelayPilotApp(App[None]):
                 self.query_one(PromptComposer).set_active(True)
             return
 
-        if isinstance(event, EditProposalStarted):
+        if isinstance(event, (EditProposalStarted, MemoryProposalStarted)):
+            if isinstance(event, MemoryProposalStarted) and event.request_id:
+                self._memory_request_ids.add(event.request_id)
             # Browser-side identity is authoritative, even if the UI receives
             # /edit enablement and response events very close together.
             if event.request_id:
                 self._edit_request_ids.add(event.request_id)
-                self._set_request_progress(event.request_id, "● Preparing edit proposal…")
+                self._set_request_progress(event.request_id, ("Preparing memory proposals..." if event.request_id in self._memory_request_ids
+                     else "Preparing edit proposal..."))
             return
 
         if isinstance(event, EditModeChanged):
@@ -177,6 +186,7 @@ class RelayPilotApp(App[None]):
             return
 
         if isinstance(event, EditReviewResult):
+            review_kind = "Memory" if event.request_id in self._memory_request_ids else "Edit"
             if not event.successful and event.request_id:
                 self._edit_review_failed_requests.add(event.request_id)
 
@@ -206,9 +216,9 @@ class RelayPilotApp(App[None]):
                 # or its own actionable error below the individual review cards.
                 await self.query_one(ConversationView).add_message("assistant", event.message)
             status_bar.set_request_status(
-                "Edit review finished" if event.successful
-                else "Edit review has errors; see file outcomes" if review_ids
-                else "Edit proposal invalid"
+                f"{review_kind} review finished" if event.successful
+                else f"{review_kind} review has errors; see file outcomes" if review_ids
+                else f"{review_kind} proposal invalid"
             )
             self._set_request_progress(
                 event.request_id,
@@ -219,7 +229,8 @@ class RelayPilotApp(App[None]):
         if isinstance(event, ResponseStarted):
             self._set_request_progress(
                 event.request_id,
-                "● Generating edit proposal…"
+                ("Generating memory proposals..." if event.request_id in self._memory_request_ids
+                 else "Generating edit proposal...")
                 if event.request_id in self._edit_request_ids
                 else "● Generating answer…",
             )
@@ -263,10 +274,11 @@ class RelayPilotApp(App[None]):
                 await message.finalize_markdown()
             elapsed = monotonic() - self._request_started_at.get(event.request_id or "", monotonic())
             if event.request_id in self._edit_review_failed_requests:
+                review_kind = "Memory" if event.request_id in self._memory_request_ids else "Edit"
                 status_bar.set_request_status(
-                    "Edit review has errors; see file outcomes"
+                    f"{review_kind} review has errors; see file outcomes"
                     if self._review_request_ids.get(event.request_id or "")
-                    else "Edit proposal invalid; no change approved"
+                    else f"{review_kind} proposal invalid; no change approved"
                 )
             else:
                 status_bar.set_request_status(f"Completed · {elapsed:.1f}s")
@@ -338,6 +350,21 @@ class RelayPilotApp(App[None]):
             status_bar.set_workspace_status(f"{count} entr{'y' if count == 1 else 'ies'}")
             return
 
+        if isinstance(event, ContextDeliveryChanged):
+            request_id = event.request_id
+            if not request_id:
+                return
+            widget = self._context_widgets.get(request_id)
+            if widget is None:
+                message = self._user_request_widgets.get(request_id)
+                if message is not None:
+                    message.set_displayed_user_request(display_request(message.raw_content, event.references))
+                widget = await self.query_one(ConversationView).add_context_review(event)
+                self._context_widgets[request_id] = widget
+            else:
+                widget.update_delivery(event)
+            return
+
         if isinstance(event, AttachmentStatusChanged):
             self.notify(
                 f"{event.file_name}: {event.status}"
@@ -353,7 +380,8 @@ class RelayPilotApp(App[None]):
             # transcript. Keep that readable flow and provide persistent
             # Apply/Reject controls, rather than opening a disconnected modal.
             self._edit_request_ids.add(event.request_id or "")
-            self._set_request_progress(event.request_id, "● Waiting for edit approval…")
+            self._set_request_progress(event.request_id, ("Waiting for memory approval..." if event.request_id in self._memory_request_ids
+                 else "Waiting for edit approval..."))
             review = await self.query_one(ConversationView).add_edit_review(
                 event.approval_id, event.file_name, event.reason, event.diff
             )
@@ -383,7 +411,7 @@ class RelayPilotApp(App[None]):
         if isinstance(event, AppNotice):
             severity = event.severity if event.severity in {"information", "warning", "error"} else "information"
             # Inventories and memory lists remain available after a toast closes.
-            if event.title in {"Memory", "Workspace files", "Edit destination"}:
+            if event.title in {"Memory", "Memory save", "Workspace files", "Edit destination", "Archive delivery", "Archive cleanup"}:
                 await self.query_one(ConversationView).add_message(
                     "assistant", event.message
                 )
@@ -408,7 +436,7 @@ class RelayPilotApp(App[None]):
         results: dict[str, list[str]] = {}
         for line in message.splitlines():
             file_name, separator, status = line.rpartition(": ")
-            if separator and status.strip().upper() in {"APPLIED", "REJECTED", "FAILED"}:
+            if separator and status.strip().upper() in {"APPLIED", "REJECTED", "FAILED", "DUPLICATE"}:
                 results.setdefault(file_name, []).append(status.strip().upper())
         return results
 
@@ -671,9 +699,13 @@ class RelayPilotApp(App[None]):
     def _finish_request(self, request_id: str | None) -> None:
         if request_id is None:
             return
+        context = self._context_widgets.pop(request_id, None)
+        if context is not None:
+            context.finish_pending("Delivery stopped")
         if self._pending_review_request == request_id:
             self._abandon_pending_review(request_id, "Review ended — not applied.")
         self._edit_request_ids.discard(request_id)
+        self._memory_request_ids.discard(request_id)
         self._edit_review_failed_requests.discard(request_id)
         self._request_started_at.pop(request_id, None)
         if self._active_request_id == request_id:
