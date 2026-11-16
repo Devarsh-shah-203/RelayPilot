@@ -8,6 +8,7 @@ from textual.widgets import Static
 
 from terminal.widgets.message import ConversationMessage
 from terminal.widgets.edit_review import InlineEditReview
+from terminal.widgets.context_review import ContextReview
 
 
 class ConversationView(VerticalScroll):
@@ -54,6 +55,12 @@ class ConversationView(VerticalScroll):
     ) -> InlineEditReview:
         """Append a proposed edit after the prompt; preserve earlier reviews."""
         review = InlineEditReview(approval_id, file_name, reason, diff)
+        await self.mount(review)
+        self.scroll_end(animate=False)
+        return review
+
+    async def add_context_review(self, event) -> ContextReview:
+        review = ContextReview(event)
         await self.mount(review)
         self.scroll_end(animate=False)
         return review
