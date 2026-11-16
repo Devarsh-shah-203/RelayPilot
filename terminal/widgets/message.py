@@ -101,6 +101,11 @@ class ConversationMessage(Vertical):
         progress.update(label or "")
         progress.display = bool(label)
 
+    def set_displayed_user_request(self, text: str) -> None:
+        """Only alter presentation; raw_content keeps the original request."""
+        if self.role == "user":
+            self.query_one("#message-body", Static).update(text or "(Selected context)")
+
     def append_text(self, delta: str) -> None:
         """Append a response delta without replacing previously received text."""
         if not delta or self._markdown_finalized:
