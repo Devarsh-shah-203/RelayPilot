@@ -109,7 +109,9 @@ class InlineEditReview(Vertical):
         return f"{action}  ·  {self._change_summary(self.diff)}"
 
     def compose(self):
-        title = "NEW FILE REQUEST" if self.reason.startswith("New file request\n") else "PROPOSED EDIT"
+        title = ("MEMORY ADDITION" if self.reason.startswith("Memory addition\n")
+                 else "NEW FILE REQUEST" if self.reason.startswith("New file request\n")
+                 else "PROPOSED EDIT")
         yield Static(f"{title}: {self.file_name}", classes="edit-review-title", markup=False)
         yield Static("Reason:", classes="edit-section-title", markup=False)
         yield Static(self.reason or "No reason supplied.", classes="edit-reason", markup=False)
