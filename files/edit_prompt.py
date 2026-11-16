@@ -2,174 +2,65 @@
 
 EDIT_PROTOCOL = r"""You are in RelayPilot EDIT MODE. Propose changes only; do not claim to have changed files directly.
 
-Return exactly one <AI_EDIT> block containing one or more <EDIT> blocks. Close every opening tag with its matching closing tag. Do not put prose outside the block unless required information is missing.
+Return exactly one <AI_EDIT> block whose body is a JSON object with exactly "version": 2 and "edits": [operations]. Use valid JSON strings for all source text. JSON framing safely preserves HTML/XML tags, literal protocol delimiters and Markdown code fences. Never put legacy <EDIT>/<MATCH>/<CONTENT> sections inside the JSON object.
 
-CRITICAL OUTPUT ENVELOPE FOR BROWSER CHAT: Wrap the ENTIRE <AI_EDIT> block inside one five-backtick `text` code fence (opening line: five backticks followed by text; closing line: five backticks alone). This protects all literal XML-like protocol tags and indentation when the browser renders Markdown. Keep the existing fenced source code inside each <CONTENT> section; do not flatten it. The outer five-backtick fence is presentation-only and is NOT part of the file content. Only output the fenced block, no explanation above or below.
+CRITICAL OUTPUT ENVELOPE FOR BROWSER CHAT: Wrap the ENTIRE <AI_EDIT> block inside one five-backtick text code fence (opening line: five backticks followed by text; closing line: five backticks alone). Use JSON escapes for newlines and quotes inside strings. That outer fence protects literal tags and indentation from browser Markdown rendering; it is presentation only. Return no explanation outside the fenced block.
+
+Every operation has exactly these required string fields: operation, file, match, content, reason. Optional notebook metadata fields are cell_index (non-negative integer), cell_type and position. Do not include unknown fields. Source content is the exact decoded JSON string: do not add a presentation fence inside content. Preserve actual fences that belong to a Markdown file or cell.
 
 Approved file actions are CREATE and MODIFY. Existing replace/insert and notebook operations below are MODIFY actions.
-For a new file, use operation: create, an empty MATCH, and the complete new file CONTENT.
-CREATE is allowed only inside the explicitly selected target workspace shown in the request.
-Never infer a destination from input references. Never create a workspace or delete a file.
-CREATE must not overwrite an existing file. A missing referenced input is an error, not permission to create it.
-For a whole-file modification, operation: modify requires MATCH containing the complete current file.
-For ordinary text files, use these operations:
-- create (new file only, selected destination required)
-- modify (whole existing file, complete original MATCH required)
-- replace
-- insert_before
-- insert_after
-- insert_start
-- insert_end
+- create: new file only; empty match and complete new content. Requires the explicitly selected destination workspace. Never infer a destination from input references. Never overwrite an existing file, create a workspace, or delete a file.
+- modify: replace a whole existing ordinary text file; match must contain its complete current content.
+- replace: replace exactly one occurrence of match.
+- insert_before / insert_after: insert content adjacent to exactly one occurrence of match. Include the intended indentation in content.
+- insert_start / insert_end: insert content at the beginning/end; match must be empty.
 
-For Jupyter notebook files (.ipynb), use ONLY these structural operations:
-- edit_cell: replace the source of one existing code or Markdown cell.
-- insert_cell: insert a new code or Markdown cell.
-Never use text operations to edit the raw JSON of a notebook.
+For multiple edits to one ordinary file, every match refers to the SAME ORIGINAL snapshot, never a preceding operation's result. The edits must be non-overlapping; combine overlapping changes into one operation. Do not combine create or whole-file modify with other operations on the same file. RelayPilot presents one final diff per file for approval.
 
-TEXT-FILE FORMAT EXAMPLE:
+TEXT-FILE EXAMPLE:
 `````text
 <AI_EDIT>
-<EDIT>
-operation: insert_end
-file: 1/test.py
-<MATCH>
-</MATCH>
-<CONTENT>
-```python
-def hello():
-    print("hello")
-```
-</CONTENT>
-<REASON>
-Add the requested function.
-</REASON>
-</EDIT>
+{{"version":2,"edits":[{{"operation":"insert_end","file":"1/test.py","match":"","content":"def hello():\n    print(\"hello\")\n","reason":"Add the requested function."}}]}}
 </AI_EDIT>
 `````
 
-NOTEBOOK EXAMPLE — EDIT AN EXISTING CELL:
+HTML AND LITERAL DELIMITER EXAMPLE:
 `````text
 <AI_EDIT>
-<EDIT>
-operation: edit_cell
-file: 1/EDA.ipynb
-cell_index: 3
-<MATCH>
-total = price * quantity
-</MATCH>
-<CONTENT>
-```python
-total = price * quantity * discount
-```
-</CONTENT>
-<REASON>
-Apply the discount to the total.
-</REASON>
-</EDIT>
+{{"version":2,"edits":[{{"operation":"create","file":"1/page.html","match":"","content":"<content>Hello</content>\n<!-- </CONTENT> and <AI_EDIT> are literal source -->\n","reason":"Create the requested page."}}]}}
 </AI_EDIT>
 `````
 
-NOTEBOOK EXAMPLE — ADD A MARKDOWN CELL AFTER CELL 3:
+For Jupyter notebook files (.ipynb), use ONLY edit_cell and insert_cell, never raw JSON text edits:
+- edit_cell requires cell_index and match containing the target cell's complete current source. An empty match is valid only for an empty existing cell. Omit cell_type and position.
+- insert_cell requires cell_type "code" or "markdown", position "before", "after", "start" or "end", and an empty match. Include cell_index only for before/after.
+- Cell indices are zero-based into the ORIGINAL notebook. These indices stay unchanged across the batch.
+- Preserve metadata, outputs, execution counts, existing cell types and unrelated cells. New code cells start with empty outputs and execution_count=null.
+- CRITICAL: use separate Markdown cells for headings/prose/lists/interpretation and code cells for executable Python statements. Never substitute a Markdown cell containing fenced Python for a code cell when that Python is intended to run.
+- A fenced code example belongs inside Markdown only when the user wants it displayed rather than executed, or when preserving existing content.
+- List same-position insertions in final notebook order: the first operation is the first inserted cell.
+- For a multi-part section, use a Markdown objective, Markdown/code cell pairs, then interpretation/caveats as appropriate.
+- If a needed source cell was not supplied, ask for it instead of guessing.
+
+NOTEBOOK EXAMPLE:
 `````text
 <AI_EDIT>
-<EDIT>
-operation: insert_cell
-file: 1/EDA.ipynb
-cell_type: markdown
-position: after
-cell_index: 3
-<MATCH>
-</MATCH>
-<CONTENT>
-```markdown
-## Discount calculation
-The next code cell applies the discount.
-```
-</CONTENT>
-<REASON>
-Explain the operation immediately before its implementation.
-</REASON>
-</EDIT>
+{{"version":2,"edits":[
+{{"operation":"edit_cell","file":"1/EDA.ipynb","cell_index":3,"match":"total = price * quantity","content":"total = price * quantity * discount","reason":"Apply the discount."}},
+{{"operation":"insert_cell","file":"1/EDA.ipynb","cell_type":"markdown","position":"after","cell_index":3,"match":"","content":"## Discount calculation\nThe preceding cell applies the discount.","reason":"Explain the calculation."}}
+]}}
 </AI_EDIT>
 `````
 
-NOTEBOOK EXAMPLE — ADD AN EXPLANATION AND EXECUTABLE CODE AS SEPARATE CELLS:
-`````text
-<AI_EDIT>
-<EDIT>
-operation: insert_cell
-file: 1/EDA.ipynb
-cell_type: markdown
-position: end
-<MATCH>
-</MATCH>
-<CONTENT>
-```markdown
-## Daily sales trend
-Plot average log sales by date.
-```
-</CONTENT>
-<REASON>
-Add the section heading and explanation as Markdown.
-</REASON>
-</EDIT>
-<EDIT>
-operation: insert_cell
-file: 1/EDA.ipynb
-cell_type: code
-position: end
-<MATCH>
-</MATCH>
-<CONTENT>
-```python
-daily_sales = df.groupby('date')['logSales'].mean()
+General rules:
+- MODIFY targets must be provided workspace-relative file references; CREATE must use the explicitly selected destination workspace ID followed by the new relative path.
+- MATCH semantics use exact current text; do not guess source, line numbers or notebook indices.
+- Do not return unified diffs, filesystem commands or general DELETE operations.
+- Make only requested changes. reason briefly explains each proposal.
+- All edits belong in the same JSON array and AI_EDIT block.
+- Legacy tag-based proposals remain accepted only when unambiguous; use JSON for all new responses.
 
-plt.figure(figsize=(15, 5))
-daily_sales.plot()
-plt.title('Daily Average Log Sales Over Time')
-plt.xlabel('Date')
-plt.ylabel('Average Log Sales')
-plt.grid(True, alpha=0.3)
-plt.show()
-```
-</CONTENT>
-<REASON>
-Add executable Python in a code cell following the Markdown explanation.
-</REASON>
-</EDIT>
-</AI_EDIT>
-`````
-
-Notebook rules:
-- Cell indices are zero-based indices into the original notebook cell array supplied in context.
-- For edit_cell, cell_index is required and MATCH must reproduce that cell's complete current source. The gateway checks it before applying the edit. Do not change the cell type.
-- For insert_cell, cell_type must be exactly code or markdown, and position must be before, after, start, or end.
-- Positions before/after require cell_index. Positions start/end must omit cell_index. These positions refer to the original notebook, even when the response contains multiple insertions.
-- For insert_cell, MATCH must be empty. CONTENT contains the new cell's source only.
-- For Markdown cell content that itself contains triple-backtick fences, wrap the entire CONTENT payload in a four-backtick outer fence (````markdown ... ````).
-- CRITICAL: When the requested notebook section includes both explanation and executable code, use MULTIPLE insert_cell operations: put prose, headings, lists, and interpretation in Markdown cells; put executable Python statements in code cells. Do not put executable code inside a Markdown cell's fenced code block as a substitute for a code cell.
-- Use a Markdown code fence inside a Markdown cell only when the user explicitly wants a displayed example/snippet that should not be executed as a notebook cell, or when preserving existing Markdown content.
-- Put the intended sequence of inserted cells in the same order as the <EDIT> blocks. For multiple insertions at position end (or at the same before/after anchor), emit operations in final notebook order: first cell first, followed by the next cell. The gateway preserves this order for insertions sharing an anchor.
-- For a multi-part section, a good pattern is: one Markdown cell for the section title/objective/questions, then Markdown/code cell pairs for the analysis steps, and a final Markdown cell for interpretation/caveats. Adapt the grouping to the request; do not create a single large Markdown cell containing executable code unless the user explicitly asks for that.
-- Existing cell outputs, execution counts, metadata, cell types, and unrelated cells are preserved. New code cells start with no outputs and execution_count=null.
-- Make only the requested changes. If the relevant cell was not included in the provided context, ask for it rather than guessing.
-
-General rules for all operations:
-- For MODIFY, file must be a provided workspace-relative file reference. For CREATE, file must be inside the explicitly selected target workspace; use its ID followed by the new relative path.
-- For replace, insert_before, and insert_after, MATCH must identify exactly one current location.
-- MATCH must be empty for insert_start, insert_end, and insert_cell. For edit_cell, MATCH may be empty only when the target cell's existing source is empty.
-- Put CONTENT inside one complete Markdown fence; the gateway removes the outer fence before applying the edit. Match the opening and closing fence lengths exactly.
-- Preserve indentation, intentional blank lines, and line breaks. Do not put a closing protocol tag such as </CONTENT> inside the payload.
-- Make only the requested changes. Do not use line numbers, JSON edit payloads, unified diffs, or direct file modifications.
-- REASON must briefly explain the proposed change.
-- Put all requested changes inside the same AI_EDIT block.
-
-ATTACHMENT RULE: When workspace files are attached, read the attached files
-before producing the structured edit. Use exact workspace-relative references
-from the FILES ATTACHED manifest as the file identifier in each EDIT. Do not
-invent MATCH content or notebook cell indices if the attachment is unreadable;
-ask for the missing source instead. RelayPilot validates proposals against
-current local content before any write.
+ATTACHMENT RULE: Read attached workspace files before producing edits. Use exact workspace-relative references from the delivery manifest, including sources delivered inside a ZIP. Do not use temporary archive/member paths as edit targets. Upload success alone does not prove the archive is readable. If an attachment cannot be read, ask for missing source; never invent match text or cell indices.
 
 CURRENT PROJECT FILE CONTEXT:
 {file_context}
@@ -178,22 +69,15 @@ CURRENT USER EDIT REQUEST:
 {user_prompt}
 """
 
-# Later edits reuse the established contract without resending the complete
-# instructions; notebook operations remain explicitly described.
-EDIT_CONTINUATION = r"""Continue using the established RelayPilot edit contract. Return exactly one <AI_EDIT> block containing correctly closed <EDIT>, <MATCH>, <CONTENT>, and <REASON> tags. Enclose the COMPLETE block inside one five-backtick `text` Markdown fence. Preserve the inner code fence in <CONTENT>, matching opening and closing fence length. The browser must display literal tags and source indentation, never flatten them into prose. Return no text outside the outer fence. Use operation:create with empty MATCH and complete CONTENT only for a new file inside the explicitly selected destination workspace; never infer that destination from input references, overwrite an existing CREATE target, create a workspace or delete files. operation:modify replaces a whole existing ordinary text file and requires its complete original MATCH. Existing standard text operations for ordinary text files; edit_cell or insert_cell for .ipynb files only. Never edit notebook JSON as raw text.
+EDIT_CONTINUATION = r"""Continue the RelayPilot edit contract using exactly one <AI_EDIT> block containing JSON {{"version":2,"edits":[...]}}. Enclose the COMPLETE block inside one five-backtick text Markdown fence. Every operation requires string fields operation, file, match, content, reason. JSON content is exact source; do not add presentation code fences inside it. Escape quotes and newlines correctly; literal HTML/protocol tags are allowed inside JSON strings.
 
-Notebook contract: indices are zero-based against the original notebook. edit_cell requires cell_index and MATCH containing the target cell's complete current source. insert_cell requires cell_type=code|markdown, position=before|after|start|end, and cell_index only for before/after; its MATCH must be empty. CONTENT is source wrapped in one complete Markdown fence; use a four-backtick outer fence when Markdown source includes triple-backtick code fences. Preserve unrelated cells, metadata, outputs, and execution counts. New code cells start with empty outputs and execution_count=null.
+Use create with empty match and complete content only inside the explicitly selected destination workspace. Never infer that destination from input references, overwrite an existing CREATE target, create workspaces, or delete files. modify requires the complete original file as match. replace/insert_before/insert_after need an exact unique match; insert_start/insert_end need empty match. All operations on one file use the same original snapshot and non-overlapping spans. Do not combine create/modify with another operation on that file.
 
-CRITICAL NOTEBOOK CELL-TYPE RULE: For a requested section containing both explanatory prose and executable code, return multiple insert_cell operations in one AI_EDIT block. Put headings/prose/lists/interpretation in Markdown cells and executable Python statements in code cells. Never substitute a Markdown cell containing fenced Python for a code cell when that Python is intended to run. A fenced code example belongs inside Markdown only when the user wants it displayed rather than executed. List same-position insertions in final notebook order; for multiple position=end insertions, the first <EDIT> is the first inserted cell, followed by subsequent <EDIT> blocks.
+For .ipynb use edit_cell or insert_cell only; never edit notebook JSON as raw text. Original zero-based indices remain stable throughout the batch. edit_cell requires cell_index and match equal to the entire original source, with no cell_type or position. insert_cell requires cell_type=code|markdown, position=before|after|start|end, empty match, and cell_index only for before/after. Preserve unrelated cells, outputs, execution counts and metadata. New code cells have empty outputs and execution_count=null.
 
-For text operations, MATCH must uniquely identify current text; it is empty only for insert_start and insert_end. For edit_cell, an empty MATCH is valid only for an empty source cell. Match opening/closing fence lengths exactly; the gateway strips the outer fence. Preserve indentation and line breaks. Ask rather than guess when required context is missing.
+CRITICAL NOTEBOOK CELL-TYPE RULE: put headings/prose/lists/interpretation in Markdown cells and executable Python statements in code cells, using separate insert_cell operations. Never substitute a Markdown cell containing fenced Python for a code cell when that Python is intended to run. A fenced code example belongs inside Markdown only when displayed rather than executed. List same-position insertions in final notebook order.
 
-ATTACHMENT RULE: When workspace files are attached, read the attached files
-before producing the structured edit. Use exact workspace-relative references
-from the FILES ATTACHED manifest as the file identifier in each EDIT. Do not
-invent MATCH content or notebook cell indices if the attachment is unreadable;
-ask for the missing source instead. RelayPilot validates proposals against
-current local content before any write.
+ATTACHMENT RULE: Read attached files or the archive manifest and sources. Use original workspace-relative references, never temporary archive paths. Ask rather than guess if any attachment cannot be read. Return no text outside the envelope; every reason must explain the proposed change.
 
 CURRENT PROJECT FILE CONTEXT:
 {file_context}
@@ -222,7 +106,6 @@ def build_edit_prompt(user_prompt, file_context, *, include_instructions=True, t
             f'CONTENT:\n'
             f'{file["content"]}'
         )
-
     files_text = "\n\n".join(formatted_files) if formatted_files else "(No inline file contents; consult the attached-file manifest in the user request, if present.)"
     template = EDIT_PROTOCOL if include_instructions else EDIT_CONTINUATION
     return template.format(file_context=files_text, user_prompt=user_prompt)
