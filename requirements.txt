@@ -4,3 +4,4 @@ pyee==13.0.1
 typing_extensions==4.16.0
 textual>=8.2.8,<9.0.0
 rich>=13.0.0
+pathspec==0.12.1
