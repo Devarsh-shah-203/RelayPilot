@@ -257,6 +257,16 @@ class AttachmentStatusChanged(RuntimeEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class ContextDeliveryChanged(RuntimeEvent):
+    """One request-scoped context inventory, updated through delivery."""
+    files: tuple[tuple[str, str], ...]
+    stage: str
+    references: tuple[str, ...] = ()
+    archive_name: str | None = None
+    attachment_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class EditModeChanged(RuntimeEvent):
     enabled: bool
 
@@ -264,6 +274,11 @@ class EditModeChanged(RuntimeEvent):
 @dataclass(frozen=True, slots=True)
 class EditProposalStarted(RuntimeEvent):
     """The browser request carries a structured edit proposal, not chat prose."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryProposalStarted(RuntimeEvent):
+    """A structured memory proposal is rendered through approval cards."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,8 +342,10 @@ RuntimeEventType: TypeAlias = (
     | UserActionRequired
     | MemoryStatusChanged
     | AttachmentStatusChanged
+    | ContextDeliveryChanged
     | EditModeChanged
     | EditProposalStarted
+    | MemoryProposalStarted
     | EditReviewResult
     | EditApprovalRequired
     | UserInputRequested
