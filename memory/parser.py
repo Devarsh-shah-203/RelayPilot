@@ -1,192 +1,76 @@
+"""Strict parsing of untrusted model proposals; parsing never writes files."""
 import json
-
 
 MEMORY_START = "<AI_MEMORY>"
 MEMORY_END = "</AI_MEMORY>"
+DEFAULT_PATHS = {
+    ".ai/plan.md", ".ai/progress.md", ".ai/discoveries.md",
+    ".ai/closed-ideas.md", ".ai/cookbooks.md",
+}
+LEGACY_NAMES = {
+    "plan": ".ai/plan.md", "progress": ".ai/progress.md",
+    "discoveries": ".ai/discoveries.md", "closed_ideas": ".ai/closed-ideas.md",
+    "cookbooks": ".ai/cookbooks.md",
+}
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field: {key}")
+        result[key] = value
+    return result
 
 
 class MemoryParser:
-    """
-    Parses structured memory proposals returned by an LLM.
+    ALLOWED_FILES = set(LEGACY_NAMES)
 
-    Expected format:
-
-    <AI_MEMORY>
-    {
-        "updates": [
-            {
-                "file": "progress",
-                "content": "Something important..."
-            }
-        ]
-    }
-    </AI_MEMORY>
-    """
-
-    ALLOWED_FILES = {
-        "plan",
-        "progress",
-        "discoveries",
-        "closed_ideas",
-        "cookbooks",
-    }
-
-    def parse(self, response):
-        """
-        Extract and validate the AI_MEMORY block.
-
-        Returns:
-            list[dict]
-
-        Returns [] only when no AI_MEMORY block exists
-        or when updates is explicitly an empty list.
-        """
-
+    def parse(self, response, *, allowed_paths=None, max_entry_chars=20000):
         if not isinstance(response, str):
-            raise TypeError(
-                "Response must be a string."
-            )
-
+            raise TypeError("Response must be a string.")
+        if len(response) > 250000:
+            raise ValueError("Memory proposal exceeds the response size limit.")
         start = response.find(MEMORY_START)
-        end = response.find(MEMORY_END)
-
-        # ----------------------------------------------------
-        # No memory block
-        # ----------------------------------------------------
-
-        if start == -1 and end == -1:
-            return []
-
-        # One tag exists without the other
-        if start == -1 or end == -1:
-            raise ValueError(
-                "Incomplete AI_MEMORY block."
-            )
-
-        # ----------------------------------------------------
-        # Make sure the closing tag comes after opening tag
-        # ----------------------------------------------------
-
-        if end <= start:
-            raise ValueError(
-                "Invalid AI_MEMORY block."
-            )
-
-        # ----------------------------------------------------
-        # Reject multiple memory blocks
-        # ----------------------------------------------------
-
-        second_start = response.find(
-            MEMORY_START,
-            start + len(MEMORY_START)
-        )
-
-        second_end = response.find(
-            MEMORY_END,
-            end + len(MEMORY_END)
-        )
-
-        if second_start != -1 or second_end != -1:
-            raise ValueError(
-                "Multiple AI_MEMORY blocks are not allowed."
-            )
-
-        # ----------------------------------------------------
-        # Extract JSON
-        # ----------------------------------------------------
-
-        json_start = start + len(MEMORY_START)
-
-        payload = response[
-            json_start:end
-        ].strip()
-
-        if not payload:
-            raise ValueError(
-                "AI_MEMORY block is empty."
-            )
-
-        # ----------------------------------------------------
-        # Parse JSON
-        # ----------------------------------------------------
-
+        if start < 0:
+            raise ValueError("Expected exactly one AI_MEMORY JSON proposal block; regenerate the response.")
+        prefix = response[:start]
+        if MEMORY_END in prefix:
+            raise ValueError("Invalid AI_MEMORY block framing.")
+        payload = response[start + len(MEMORY_START):].lstrip()
         try:
-            data = json.loads(payload)
-
+            document, end = json.JSONDecoder(object_pairs_hook=_unique_object).raw_decode(payload)
         except json.JSONDecodeError as error:
-            raise ValueError(
-                f"Invalid JSON inside AI_MEMORY: {error}"
-            ) from error
-
-        # ----------------------------------------------------
-        # Validate root structure
-        # ----------------------------------------------------
-
-        if not isinstance(data, dict):
-            raise ValueError(
-                "AI_MEMORY must contain a JSON object."
-            )
-
-        # "updates" must exist
-        if "updates" not in data:
-            raise ValueError(
-                "AI_MEMORY must contain an 'updates' field."
-            )
-
-        updates = data["updates"]
-
-        # "updates" must be a list
-        if not isinstance(updates, list):
-            raise ValueError(
-                "'updates' must be a list."
-            )
-
+            raise ValueError(f"Invalid JSON inside AI_MEMORY: {error}") from error
+        suffix = payload[end:].lstrip()
+        if not suffix.startswith(MEMORY_END):
+            raise ValueError("Incomplete AI_MEMORY block.")
+        trailing = suffix[len(MEMORY_END):]
+        if MEMORY_START in trailing or MEMORY_END in trailing:
+            raise ValueError("Multiple AI_MEMORY blocks are not allowed.")
+        if not isinstance(document, dict) or set(document) != {"updates"}:
+            raise ValueError("AI_MEMORY must contain exactly the updates field.")
+        updates = document["updates"]
+        if not isinstance(updates, list) or len(updates) > 100:
+            raise ValueError("Memory updates must be a list with at most 100 entries.")
+        allowed = set(DEFAULT_PATHS if allowed_paths is None else allowed_paths)
         validated = []
-
-        # ----------------------------------------------------
-        # Validate every update
-        # ----------------------------------------------------
-
+        seen = set()
         for update in updates:
-
-            if not isinstance(update, dict):
-                raise ValueError(
-                    "Each memory update must be an object."
-                )
-
-            file_name = update.get("file")
-            content = update.get("content")
-
-            # ------------------------------------------------
-            # File validation
-            # ------------------------------------------------
-
-            if file_name not in self.ALLOWED_FILES:
-                raise ValueError(
-                    f"Invalid memory file: {file_name}"
-                )
-
-            # ------------------------------------------------
-            # Content validation
-            # ------------------------------------------------
-
-            if not isinstance(content, str):
-                raise ValueError(
-                    "Memory content must be a string."
-                )
-
-            content = content.strip()
-
-            if not content:
-                raise ValueError(
-                    "Memory content cannot be empty."
-                )
-
-            validated.append(
-                {
-                    "file": file_name,
-                    "content": content,
-                }
-            )
-
+            if not isinstance(update, dict) or set(update) != {"file", "content"}:
+                raise ValueError("Each memory update must contain exactly file and content.")
+            name, content = update["file"], update["content"]
+            if not isinstance(name, str):
+                raise ValueError("Memory destination must be a registered path.")
+            name = LEGACY_NAMES.get(name, name)
+            if name not in allowed:
+                raise ValueError(f"Unregistered, unavailable or disallowed memory destination: {name}")
+            if name.casefold() in seen:
+                raise ValueError(f"Duplicate memory destination in proposal: {name}")
+            if not isinstance(content, str) or not content.strip() or "\x00" in content:
+                raise ValueError("Memory content must be nonempty Markdown without null bytes.")
+            if len(content) > max_entry_chars:
+                raise ValueError(f"Memory addition is too large: {name} (limit {max_entry_chars} characters)")
+            seen.add(name.casefold())
+            validated.append({"file": name, "content": content.strip()})
         return validated
