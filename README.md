@@ -80,9 +80,25 @@ Bulk references such as `<1/all>` select eligible files recursively. For a liter
 
 RelayPilot keeps its memory inside the installed RelayPilot folder. Project memory lives in `RelayPilot/.ai/`, and its registry lives in `RelayPilot/.relaypilot/memory.json`. This keeps a shipped or cloned copy self-contained and independent of its parent folder or the terminal's current directory.
 
-Use `memory add architecture` to create a registered Markdown file with optional initial content; RelayPilot adds `.md` automatically. You can also use `memory renew` to register Markdown files you added to `.ai/` yourself. `memory` lists registered files. `memory refresh` includes their current contents in exactly the next model request, including `/edit`. The refresh remains pending if preparation fails before submission. Memory and referenced code share upload and fallback limits.
+Use `memory add architecture` to create and register Markdown with optional initial content; `.md` is added automatically. `memory renew` discovers direct `.ai/*.md` files, marks missing registered files, and reactivates restored files. `memory` lists active, missing and disabled entries.
 
-The existing `/save` command still extracts and appends validated project notes. Use `memory renew` to register any new Markdown files it creates before refreshing memory. Its extraction format is unchanged.
+`/memory architecture` selects one registered memory for the next normal task. Repeated commands accumulate unique selections. `memory refresh` selects all eligible registered memory instead. Both work before or after `/edit`; preparation or upload failure leaves the selection pending until browser submission is verified.
+
+`/memory remove architecture` asks for explicit destructive confirmation, then deletes the file and its registry entry. Cancel changes nothing. Removed memories are not recreated automatically.
+
+`/save` asks the connected model for durable additions using the conversation available to it, registered file purposes and bounded existing content. RelayPilot previews each proposed Markdown append and requires approval before writing. Custom registered memories are supported. `/save` preserves pending task memory selections and does not create unregistered files.
+
+### Automatic ZIP delivery and privacy
+
+One to four eligible distinct source files keep the existing upload/selected-notebook delivery flow. At **five or more**, RelayPilot packages all selected workspace files and memory into one temporary ZIP, even across unrelated folders and workspace IDs. The ZIP preserves relative paths and includes a manifest mapping each member to its original reference.
+
+Archives are staged in `RelayPilot/.relaypilot/dump/`, verified locally and uploaded through the existing provider adapter. They stay available through submission and are removed when the request ends. Originals remain untouched. Failed cleanup is reported and tracked for safe recovery.
+
+Upload confirmation verifies the ZIP attachment, not whether the model can read it. Explicit unreadability is reported; provider quotas and size limits still apply. `RELAYPILOT_ZIP_MAX_BYTES` limits compressed size and defaults to the bulk byte cap. Failed uploads retain explicit retry, cancellation and budgeted complete-text recovery where possible.
+
+Edit `RelayPilot/.pilotignore` to exclude files and folders from every context path. Defaults are created only if absent. Gitignore-style globs and directory rules are supported; `!` negation is rejected in this version. External workspaces use virtual paths such as `workspaces/4/backend/private/`; memory matches `.ai/<name>.md`. Credential and containment protections cannot be overridden. Existing opaque archives are blocked because their contents have not been privacy-checked.
+
+See [Phase 2.5 implementation](PHASE2_5_IMPLEMENTATION.md) for architecture, recovery behavior and validation limits.
 
 ### Work across more than one project
 
@@ -122,9 +138,11 @@ Commands currently available in the CLI include:
 | `/cancel`                    | Leave edit mode.                                                                                                 |
 | `memory`                     | List registered project memory files. |
 | `memory add [name]`          | Create and register Markdown memory; `.md` is added automatically. |
-| `memory renew`               | Register new Markdown files; report unsupported and missing files. |
+| `memory renew`               | Sync Markdown inventory and active/missing status. |
 | `memory refresh [question]`  | Include memory once with the next model request, or the supplied question.                                                           |
-| `/save`                      | Extract durable knowledge from the current browser conversation and attempt to save a validated memory proposal. |
+| `/memory <name>`             | Select one registered memory for the next normal task. |
+| `/memory remove <name>`      | Confirm physical deletion and remove its registry entry. |
+| `/save`                      | Propose durable memory additions; preview and approve each append. |
 | `/exit`                      | Exit the CLI.                                                                                                    |
 
 `/commands` provides an in-terminal command reference with syntax, descriptions, and examples. Focused help such as `/commands memory` or `/commands workspace` narrows the reference.
@@ -186,7 +204,7 @@ RelayPilot opens a full-screen Textual terminal. Press **Enter to send** and **S
 
 ### Edit review in the terminal
 
-When `/edit` is enabled, model-generated `<AI_EDIT>` protocol text is **not** displayed as a normal assistant answer. RelayPilot keeps the raw response internally, validates it with the existing edit parser and validator, and opens a scrollable diff-review dialog for each proposed change. Use Approve/Reject (buttons or `A`/`R`). The applied/rejected outcome, or a parsing/validation error, remains visible in the conversation. Invalid proposals are never auto-applied.
+When `/edit` is enabled, model-generated `<AI_EDIT>` protocol text is **not** displayed as a normal assistant answer. RelayPilot keeps the raw response internally, validates it with the existing edit parser and validator, and opens a scrollable diff-review dialog for each proposed change. Use Approve/Reject (buttons or `A`/`R`). The applied/rejected outcome, or a parsing/validation error, remains visible in the conversation. Invalid proposals are never auto-applied. JSON edit framing preserves HTML and literal protocol markers; operations on the same file are staged into one final diff and one guarded write.
 
 ### Project name and configuration migration
 
