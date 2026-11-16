@@ -6,8 +6,11 @@ thread. This module deliberately has no Textual or Playwright imports.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
+from difflib import unified_diff
 from hashlib import sha256
+import logging
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from threading import Event
@@ -28,12 +31,22 @@ from files.edit_workflow import EditWorkflow
 from files.structured_context import StructuredContextBuilder
 from files.notebook_delivery import NotebookPreparationService, NotebookSelectionCancelled
 from attachments.models import AttachmentRecord, UploadReport
-from attachments.policy import FileKind, estimate_tokens
+from attachments.manager import request_upload_limit_reason
+from attachments.eligibility import EligibilityPolicy, initialize_pilotignore
+from attachments.archive import stage_archive, cleanup_abandoned_archives
+from application.archive_delivery import (
+    archive_sources, archive_inline_payloads, expand_archive_decision,
+    reports_unreadable_archive, source_fingerprint,
+)
+from attachments.policy import FileKind, estimate_tokens, inline_token_threshold
 from memory.prompts import build_save_prompt
 from memory.saver import MemorySaver
 from memory.registry import MemoryRegistry
 from application.command_registry import render_command_help
 from workspace.manager import WorkspaceManager
+from application.contracts import ContextDeliveryChanged
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +80,12 @@ class GatewayService:
         # shipped copy remains self-contained regardless of its parent folder.
         self.project_root = Path(project_dir).resolve() if project_dir is not None else Path(__file__).resolve().parents[1]
         self.memory_registry = MemoryRegistry(self.project_root)
-        self.workspace = WorkspaceManager()
+        self.workspace = WorkspaceManager(gateway_dir=self.project_root)
+        initialize_pilotignore(self.project_root)
+        cleanup_abandoned_archives(
+            self.project_root,
+            warn=lambda message: self._notice(message, title="Archive cleanup", severity="warning"),
+        )
         self.context_builder = ContextBuilder(project_dir=self.project_root)
         # Notebook cell selection is interactive. Route its prompt and summary
         # through the runtime/UI bridge instead of calling input()/print() while
@@ -82,7 +100,9 @@ class GatewayService:
             structured_context_builder=structured_context,
         )
         self.memory_session = MemoryContextSession(self.project_root)
-        self.memory_saver = MemorySaver(project_dir=self.project_root)
+        self.memory_saver = MemorySaver(registry=self.memory_registry)
+        for warning in self.memory_registry.recover_removals():
+            self._notice(warning, title="Memory", severity="warning")
         self.target_workspace_id: int | None = None
         self.edit_workflow = EditWorkflow(
             workspace_manager=self.workspace,
@@ -268,7 +288,8 @@ class GatewayService:
         if command == "/memory":
             entries = self.memory_registry.list_entries()
             message = "Registered project memory:\n" + "\n".join(
-                f"- {entry['path']}" + (" (disabled)" if not entry['enabled'] else "")
+                f"- {entry['path']} ({entry.get('status', 'active')}"
+                + (", disabled" if not entry["enabled"] else "") + ")"
                 for entry in entries
             ) if entries else "No registered memory files. Use memory add or memory renew."
             self._notice(message, title="Memory")
@@ -315,18 +336,65 @@ class GatewayService:
                 on_response_change=on_response_change,
             )
 
+        if command == "/memory remove" or command.startswith("/memory remove "):
+            name = prompt[len("/memory remove"):].strip()
+            if not name:
+                raise ValueError("Usage: /memory remove <name>")
+            snapshot = self.memory_registry.prepare_removal(name)
+            action = "unregister the already missing file" if snapshot.already_missing else "permanently delete the file"
+            answer = self.request_user_input(
+                f"REMOVE MEMORY\n{snapshot.relative_path}\n"
+                f"This will {action} and remove its memory registry entry. "
+                "This cannot be undone. Type DELETE to confirm; Cancel keeps everything unchanged."
+            )
+            if answer.strip() != "DELETE" or cancel_event.is_set():
+                return ServiceResult(message="Memory removal cancelled.")
+            try:
+                removed = self.memory_registry.remove(name, confirmed=True, expected=snapshot)
+            except Exception:
+                # Registry commit may succeed while physical staging cleanup
+                # fails. Keep the explicit error, but never retain a stale queue.
+                try:
+                    still_registered = any(
+                        entry["path"].casefold() == snapshot.relative_path.casefold()
+                        for entry in self.memory_registry.list_entries()
+                    )
+                except Exception:
+                    # Preserve the original removal/recovery error if the
+                    # registry itself is no longer safe to inspect.
+                    pass
+                else:
+                    if not still_registered:
+                        self.memory_session.remove_selection(snapshot.relative_path)
+                        self._publish_memory_status()
+                raise
+            self.memory_session.remove_selection(removed.relative_path)
+            self._publish_memory_status()
+            message = (
+                f"Unregistered {removed.relative_path}; the file was already missing."
+                if removed.already_missing else
+                f"Deleted {removed.relative_path} and removed its registry entry."
+            )
+            self._notice(message, title="Memory")
+            return ServiceResult(message=message)
+
         if command.startswith("/memory "):
-            raise ValueError("Use memory, memory refresh, memory add, or memory renew. Persistent memory on/use/off commands are retired.")
+            name = prompt[len("/memory "):].strip()
+            if name.casefold() in {"on", "off", "use"}:
+                raise ValueError("Persistent memory commands are retired. Use memory refresh or /memory <name>.")
+            policy = EligibilityPolicy(self.project_root, self.workspace)
+            entry = self.memory_registry.resolve_entry(
+                name, eligibility=lambda path: policy.exclusion_reason(path, memory=True)
+            )
+            self.memory_session.select(entry["path"])
+            self._publish_memory_status()
+            message = f"{entry['path']} is queued for the next normal task request only."
+            self._notice(message, title="Memory")
+            return ServiceResult(message=message)
 
         if command == "/save":
-            return self._run_prompt(
-                request_id,
-                build_save_prompt(),
-                cancel_event=cancel_event,
-                on_state=on_state,
-                on_response_start=on_response_start,
-                on_response_change=on_response_change,
-                save_result=True,
+            return self._run_save(
+                request_id, cancel_event, on_state, on_response_start, on_response_change
             )
 
         # Preserve the legacy behavior: unrecognized slash commands are treated as
@@ -335,6 +403,57 @@ class GatewayService:
             request_id, prompt, cancel_event=cancel_event,
             on_state=on_state, on_response_start=on_response_start,
             on_response_change=on_response_change,
+        )
+
+    def _memory_eligibility(self, policy):
+        def check(path):
+            policy.assert_unchanged()
+            return policy.exclusion_reason(path, memory=True)
+        return check
+
+    def _validate_pending_memory(self, documents, policy):
+        if not documents:
+            return
+        current = self.memory_registry.load_current(
+            names=[document.relative_path for document in documents],
+            eligibility=self._memory_eligibility(policy),
+            on_warning=lambda message: self._notice(message, title="Memory", severity="warning"),
+        )
+        current_by_name = {document.relative_path: document for document in current}
+        for document in documents:
+            latest = current_by_name.get(document.relative_path)
+            if latest is None:
+                raise ValueError(f"Selected memory became unavailable: {document.relative_path}; retry selection.")
+            if latest.raw_bytes != document.raw_bytes or latest.file_identity != document.file_identity:
+                raise ValueError(f"Selected memory changed: {document.relative_path}; retry selection.")
+
+    def _run_save(self, request_id, cancel_event, on_state, on_response_start, on_response_change):
+        if cancel_event.is_set():
+            return ServiceResult(state="CANCELLED")
+        if self.chat is None:
+            return ServiceResult(state="NOT_READY", response="Connect a browser chat before using /save.")
+        policy = EligibilityPolicy(self.project_root, self.workspace)
+        documents = self.memory_registry.load_current(
+            eligibility=self._memory_eligibility(policy),
+            on_warning=lambda message: self._notice(message, title="Memory", severity="warning"),
+        )
+        if not documents:
+            message = "No eligible registered memory destinations. Use memory add or memory renew first."
+            self._notice(message, title="Memory save", severity="warning")
+            return ServiceResult(message=message)
+        on_state("PREPARING", "Preparing memory proposals for approval")
+        prompt = build_save_prompt(
+            documents=documents,
+            max_context_chars=max(0, inline_token_threshold() * 3 - 6000),
+        )
+        if estimate_tokens(len(prompt))[1] > inline_token_threshold():
+            raise ValueError("The /save destination list exceeds the prompt budget. Reduce eligible memory destinations.")
+        policy.assert_unchanged()
+        from application.contracts import MemoryProposalStarted
+        self.emit_event(MemoryProposalStarted(request_id=request_id))
+        return self._send_prepared_request(
+            request_id, prompt, cancel_event, on_state, on_response_start, on_response_change,
+            [], [], False, True, save_documents=documents, save_policy=policy,
         )
 
     def _target_workspace_context(self):
@@ -377,8 +496,13 @@ class GatewayService:
 
         on_state("PREPARING", "Preparing prompt and project context")
         session = getattr(self, "memory_session", None)
-        include_memory = session is not None and session.should_include_memory()
-        memory_documents = self.memory_registry.load_current() if include_memory else []
+        include_memory = not save_result and session is not None and session.should_include_memory()
+        eligibility_policy = EligibilityPolicy(self.project_root, self.workspace)
+        memory_documents = self.memory_registry.load_current(
+            names=None if session.refresh_pending else session.selected_paths,
+            eligibility=self._memory_eligibility(eligibility_policy),
+            on_warning=lambda message: self._notice(message, title="Memory", severity="warning"),
+        ) if include_memory else []
         memory_by_source = {document.path.resolve(): document for document in memory_documents}
         # Memory uploads do not occupy inline space unless recovery selects them.
         # Reserve the manifest labels in both notebook and fallback calculations.
@@ -392,6 +516,7 @@ class GatewayService:
             memory_characters=memory_characters,
             edit_mode=self.edit_mode,
             trusted_memory_paths=tuple(memory_by_source),
+            eligibility_policy=eligibility_policy,
         )
         if attachment_plan.preflight_issues:
             self._notice("\n".join(attachment_plan.preflight_issues), title="Workspace files", severity="warning")
@@ -410,16 +535,20 @@ class GatewayService:
 
         selected_labels = {}
         for reference in attachment_plan.references:
-            selected_labels.setdefault(reference.path.resolve(), f"<{reference.raw_reference}>")
+            selected_labels.setdefault(reference.path.resolve(), reference.raw_reference)
         for source, document in memory_by_source.items():
-            label = document.relative_path
-            if source in selected_labels:
-                label += " (also " + selected_labels[source] + ")"
-            selected_labels[source] = label
-        if selected_labels:
-            self._notice("Selected context files:\n" + "\n".join(
-                f"- {label}" for label in selected_labels.values()
-            ), title="Workspace files")
+            selected_labels[source] = document.relative_path
+
+        def publish_context(stage, *, statuses=None, archive_name=None, attachment_count=0):
+            if selected_labels:
+                self.emit_event(ContextDeliveryChanged(
+                    request_id=request_id, stage=stage, references=tuple(attachment_plan.source_references),
+                    files=tuple((label, (statuses or {}).get(source, "Selected"))
+                                for source, label in selected_labels.items()),
+                    archive_name=archive_name, attachment_count=attachment_count,
+                ))
+
+        publish_context("Selected")
 
         # Notebook selection is the one exception to blanket upload-first:
         # selections fitting the budget are inlined; larger selections upload
@@ -480,16 +609,27 @@ class GatewayService:
                 + inventory
             )
 
-        with TemporaryDirectory(prefix="relaypilot-context-") as temp_dir:
+        with TemporaryDirectory(prefix="relaypilot-context-") as temp_dir, ExitStack() as delivery_stack:
             # Validated .ai sources are snapshotted rather than weakening the
             # browser provider's exclusion of arbitrary .ai directories.
             memory_uploads: dict[Path, Path] = {}
             memory_payloads: dict[Path, str] = {}
             for number, document in enumerate(memory_documents, 1):
                 staged = Path(temp_dir) / f"memory-{number:03d}-{document.path.name}"
-                staged.write_bytes(document.content.encode("utf-8"))
+                reason = self._memory_eligibility(eligibility_policy)(document.path)
+                if reason:
+                    raise ValueError(f"Memory became ineligible before staging: {document.relative_path}: {reason}")
+                payload = document.raw_bytes if document.raw_bytes is not None else document.content.encode("utf-8")
+                if document.path.read_bytes() != payload:
+                    raise ValueError(f"Memory changed before staging: {document.relative_path}; retry the request.")
+                staged.write_bytes(payload)
                 memory_uploads[staged.resolve()] = document.path.resolve()
                 memory_payloads[staged.resolve()] = document.content
+            use_archive = len(set(attachment_plan.paths) | set(memory_by_source)) >= 5
+            archived_members = {}
+            active_archive = None
+            archive_attached = False
+            source_fingerprints = {}
             for selection_attempt in range(3):
                 # A quota-specific 'fewer cells' decision restarts notebook
                 # selection without submitting the original prompt.
@@ -523,6 +663,7 @@ class GatewayService:
                                 - sum(len(item['content']) for item in inline_contexts)
                             ),
                             temporary_directory=Path(temp_dir),
+                            force_attachment=use_archive,
                             notice=lambda text: self._notice(text, title="Notebook delivery"),
                         )
                         selected_notebooks[source] = selected
@@ -546,7 +687,68 @@ class GatewayService:
                 if cancel_event.is_set():
                     return ServiceResult(state="CANCELLED", submitted=False)
 
-                if upload_paths:
+                # One policy snapshot governs direct files, prepared notebooks,
+                # memory snapshots, fallback and generated archives.
+                delivery_stack.enter_context(eligibility_policy.activate(
+                    prepared_sources=upload_to_original,
+                ))
+                eligibility_policy.assert_unchanged()
+                self._validate_pending_memory(memory_documents, eligibility_policy)
+                active_archive = None
+                archived_members = {}
+                archive_attached = False
+                transport_paths = upload_paths
+                transport_payloads = inline_fallback_payloads
+                transport_candidates = [
+                    path for path in attachment_plan.attachment_paths
+                    if path.suffix.casefold() != ".ipynb" and path.resolve() not in memory_by_source
+                    and any(ref.path == path and ref.kind == FileKind.TEXT for ref in attachment_plan.references)
+                ] + list(inline_fallback_payloads)
+                if use_archive and upload_paths:
+                    publish_context("Preparing ZIP")
+                    # Fingerprints refer to originals, including the full source
+                    # notebook rather than the filtered context copy.
+                    original_paths = [
+                        upload_to_original.get(Path(path).resolve(), Path(path).resolve())
+                        for path in upload_paths
+                    ]
+                    limit = request_upload_limit_reason(original_paths)
+                    if limit:
+                        raise ValueError(limit)
+                    source_fingerprints = {path: source_fingerprint(path) for path in original_paths}
+                    active_archive = delivery_stack.enter_context(stage_archive(
+                        self.project_root,
+                        archive_sources(upload_paths, upload_to_original, attachment_plan, memory_by_source),
+                        eligibility_policy=eligibility_policy,
+                        warn=lambda message: self._notice(message, title="Archive cleanup", severity="warning"),
+                    ))
+                    archived_members = {
+                        Path(source.original_path).resolve(): source.archive_path
+                        for source in active_archive.sources
+                    }
+                    archived_hashes = {row["archive_path"]: row["sha256"]
+                                       for row in active_archive.manifest["files"]}
+                    for source in active_archive.sources:
+                        if (source.path == source.original_path or source.memory_path):
+                            if archived_hashes[source.archive_path] != source_fingerprints[source.original_path.resolve()]:
+                                raise ValueError(f"Source changed before archiving: {source.archive_path}; retry the request.")
+
+                    filename_overrides.update({
+                        source: f"{active_archive.path.name}!/{member}"
+                        for source, member in archived_members.items()
+                    })
+                    recovered_payloads, bundled_text = archive_inline_payloads(
+                        active_archive, inline_fallback_payloads,
+                        max_characters=attachment_plan.token_threshold * 3,
+                    )
+                    inline_fallback_payloads.update(recovered_payloads)
+                    transport_paths = [active_archive.path]
+                    transport_candidates = [active_archive.path] if bundled_text is not None else []
+                    transport_payloads = {active_archive.path.resolve(): bundled_text} if bundled_text is not None else {}
+                    logger.info("Packaged %s context files into %s", active_archive.source_count, active_archive.path.name)
+
+                if transport_paths:
+                    publish_context("Uploading ZIP" if active_archive else "Uploading", archive_name=active_archive.path.name if active_archive else None)
                     on_state("PREPARING", "Uploading and verifying referenced files")
                     recovery_lines: list[str] = []
 
@@ -555,20 +757,22 @@ class GatewayService:
 
                     def request_recovery_choice(question: str) -> str:
                         explanation = "\n".join(recovery_lines)
+                        if active_archive is not None:
+                            explanation = (
+                                "This ZIP contains all of these selected files; skipping it omits ALL of them:\n"
+                                + "\n".join(f"- {selected_labels[source]}" for source in archived_members)
+                                + "\n\n" + explanation
+                            )
                         recovery_lines.clear()
                         return self.request_user_input(
                             f"{explanation}\n\n{question}" if explanation else question
                         )
 
                     upload_decision = upload_and_confirm(
-                        upload_paths, self.chat.page,
-                        fallback_candidates=[
-                            path for path in attachment_plan.attachment_paths
-                            if path.suffix.casefold() != '.ipynb' and path.resolve() not in memory_by_source and
-                            any(ref.path == path and ref.kind == FileKind.TEXT for ref in attachment_plan.references)
-                        ] + list(inline_fallback_payloads),
-                        inline_payloads=inline_fallback_payloads,
-                        allow_notebook_reselect=bool(selected_notebooks),
+                        transport_paths, self.chat.page,
+                        fallback_candidates=transport_candidates,
+                        inline_payloads=transport_payloads,
+                        allow_notebook_reselect=bool(selected_notebooks) and active_archive is None,
                         inline_base_characters=(inline_fallback_base_characters(
                             prompt, attachment_plan, memory_characters
                         ) + edit_prompt_reserve + notebook_manifest_reserve + memory_manifest_reserve
@@ -577,6 +781,9 @@ class GatewayService:
                         input_fn=request_recovery_choice,
                         output_fn=show_recovery_line,
                     )
+                    if active_archive is not None:
+                        upload_decision = expand_archive_decision(upload_decision, active_archive)
+                        archive_attached = bool(upload_decision.attached_paths)
                     if upload_decision.reason == 'RESELECT_NOTEBOOK':
                         if selection_attempt == 2:
                             self._notice("Notebook selection retry limit reached; no request sent.",
@@ -597,14 +804,11 @@ class GatewayService:
                                 verification_method=record.verification_method,
                             ))
                         upload_report = UploadReport(upload_report.provider_name, converted)
-                        from application.contracts import AttachmentStatusChanged
                         for record in upload_report.records:
-                            self.emit_event(AttachmentStatusChanged(
-                                attachment_id=str(record.path.resolve()),
-                                file_name=record.path.name, status=record.status.value,
-                                message=record.message, request_id=request_id,
-                            ))
+                            logger.info("Attachment %s: %s (%s; %s)", record.path.name,
+                                        record.status.value, record.message, record.verification_method)
                     if not upload_decision.proceed:
+                        publish_context("Upload failed", statuses={source: "Not delivered" for source in selected_labels})
                         self._notice(
                             "The prompt was not sent. Resolve any staged attachment cards "
                             "in Chrome before retrying.",
@@ -635,49 +839,42 @@ class GatewayService:
                 # temporary file after upload completion.
                 file_context = build_inline_context(
                     self.file_context_builder, attachment_plan,
-                    [p for p in inline_paths if p.suffix.casefold() != '.ipynb' and p.resolve() not in memory_by_source]
+                    [p for p in inline_paths if p.suffix.casefold() != '.ipynb'
+                     and p.resolve() not in memory_by_source
+                     and p.resolve() not in {Path(item["path"]).resolve() for item in inline_contexts}]
                 ) + inline_contexts
                 if selected_labels:
                     records = {record.path.resolve(): record for record in upload_report.records} if upload_report else {}
-                    outcomes = []
+                    outcomes = {}
                     for source, label in selected_labels.items():
                         if source in inline_paths:
-                            state_label = "INLINE - complete content included"
+                            state_label = "Inline"
                         elif source in attached_paths:
                             record = records.get(source)
-                            state_label = "ATTACHED - verified" if record and record.status.value == "ATTACHED" else "ATTACHED - verification evidence unavailable"
+                            state_label = (
+                                "Uploaded" if record and record.status.value == "ATTACHED" else "Unverified"
+                            )
                         else:
-                            record = records.get(source)
-                            reason = record.message if record else "not selected for delivery"
-                            state_label = "NOT DELIVERED - " + reason
-                        outcomes.append(f"- {label}: {state_label}")
-                    self._notice("Context delivery:\n" + "\n".join(outcomes), title="Workspace files")
+                            state_label = "Not delivered"
+                        outcomes[source] = state_label
+                    stage = ("No files delivered" if all(state == "Not delivered" for state in outcomes.values()) else
+                             "Partial delivery" if "Not delivered" in outcomes.values() else
+                             "Delivery unverified" if "Unverified" in outcomes.values() else
+                             "ZIP uploaded" if archive_attached else "Uploaded" if attached_paths else "Included inline")
+                    publish_context(stage, statuses=outcomes,
+                                    archive_name=active_archive.path.name if archive_attached else None,
+                                    attachment_count=1 if archive_attached else len(attached_paths))
                 delivery_prompt = build_delivery_prompt(
                     prompt, attachment_plan,
-                    attached_paths=[p for p in attached_paths if p in attachment_plan.paths],
-                    inline_paths=[p for p in inline_paths if p in attachment_plan.paths],
+                    attached_paths=attached_paths,
+                    inline_paths=inline_paths,
                     omitted_paths=omitted_paths, report=upload_report,
                     display_filenames=filename_overrides,
+                    archive_members=archived_members if archive_attached else None,
+                    archive_filename=active_archive.path.name if archive_attached else None,
+                    memory_paths={source: doc.relative_path for source, doc in memory_by_source.items()},
+                    include_memory=include_memory,
                 )
-                if include_memory:
-                    records = {record.path.resolve(): record for record in upload_report.records} if upload_report else {}
-                    memory_lines = ["PROJECT MEMORY DELIVERY", "======================="]
-                    if not memory_documents:
-                        memory_lines.append("No memory files are registered. No project memory was supplied.")
-                    for source, document in memory_by_source.items():
-                        if source in inline_paths:
-                            disposition = "complete contents included inline below"
-                        elif source in attached_paths:
-                            record = records.get(source)
-                            verified = record is not None and record.status.value == "ATTACHED"
-                            evidence = "verified provider attachment" if verified else "attachment reported without verification evidence"
-                            disposition = f"{evidence}: {filename_overrides[source]}"
-                        else:
-                            record = records.get(source)
-                            reason = record.message if record else "not selected for delivery"
-                            disposition = f"NOT DELIVERED: {reason}"
-                        memory_lines.append(f"- {document.relative_path}: {disposition}")
-                    delivery_prompt += "\n\n" + "\n".join(memory_lines)
                 if selected_notebooks:
                     # Include a concise provider-neutral index manifest in
                     # ordinary and edit prompts. Unselected source/output data
@@ -693,9 +890,7 @@ class GatewayService:
                         outputs = ','.join(map(str, prepared.output_indices)) or 'none'
                         reference = prepared.reference
                         origin_lines.append(
-                            f'- {reference}: selected original indices [{indices}], approved outputs [{outputs}]; '
-                            f'original source SHA256 {prepared.source_sha256}; '
-                            f'provider file {filename_overrides.get(source, "inline context")}'
+                            f'- {reference}: selected original indices [{indices}], approved outputs [{outputs}]'
                         )
                     delivery_prompt += '\n\n' + '\n'.join(origin_lines)
                     # A workspace notebook can be edited while the user is
@@ -726,6 +921,19 @@ class GatewayService:
             if cancel_event.is_set():
                 return ServiceResult(state="CANCELLED", submitted=False)
 
+            eligibility_policy.assert_unchanged()
+            self._validate_pending_memory(memory_documents, eligibility_policy)
+            for path in attached_paths + inline_paths:
+                reason = eligibility_policy.exclusion_reason(
+                    path, memory=path in memory_by_source,
+                    notebook=path.suffix.casefold() == ".ipynb",
+                )
+                if reason:
+                    raise ValueError(f"Context eligibility changed for {path.name}: {reason}. Clear staged cards before retrying.")
+            for source, digest in source_fingerprints.items():
+                if source_fingerprint(source) != digest:
+                    raise ValueError(f"{source.name} changed during archive delivery. Clear staged cards and retry.")
+
             # All staging files must remain alive through send_prompt, because
             # browser-side upload confirmation and submission may be asynchronous.
             return self._send_prepared_request(
@@ -733,14 +941,17 @@ class GatewayService:
                 on_response_start, on_response_change,
                 [p for p in attached_paths if p in attachment_plan.paths],
                 [p for p in inline_paths if p in attachment_plan.paths], include_memory, save_result,
-                {source: delivery.source_sha256 for source, delivery in selected_notebooks.items()},
+                {**source_fingerprints,
+                 **{source: delivery.source_sha256 for source, delivery in selected_notebooks.items()}},
+                archive_filename=active_archive.path.name if archive_attached else None,
             )
 
     def _send_prepared_request(
         self, request_id, final_prompt, cancel_event, on_state,
         on_response_start, on_response_change,
         attached_paths, inline_paths, include_memory, save_result,
-        notebook_source_fingerprints=None,
+        notebook_source_fingerprints=None, *, save_documents=(), save_policy=None,
+        archive_filename=None,
     ) -> ServiceResult:
         if cancel_event.is_set():
             return ServiceResult(state="CANCELLED", submitted=False)
@@ -754,7 +965,7 @@ class GatewayService:
                 if include_memory:
                     self.memory_session.mark_memory_sent()
                     self._publish_memory_status()
-                if self.edit_mode:
+                if self.edit_mode and not save_result:
                     self.edit_protocol_sent = True
             on_state(state, message)
 
@@ -767,8 +978,19 @@ class GatewayService:
         )
 
         if state == "COMPLETED":
+            if archive_filename and reports_unreadable_archive(result):
+                message = (
+                    f"The model reported it could not read {archive_filename}. "
+                    "The browser verified the ZIP upload, but its contents were not confirmed readable. "
+                    "Narrow the selection or use explicit text fallback; no edits from this response were applied."
+                )
+                self._notice(message, title="Archive delivery", severity="warning")
+                if self.edit_mode and not save_result:
+                    from application.contracts import EditReviewResult
+                    self.emit_event(EditReviewResult(request_id=request_id, successful=False, message=message))
+                return ServiceResult(state=state, response=result, submitted=submitted)
             if save_result:
-                self._save_memory(result)
+                self._save_memory(result, save_documents, save_policy, request_id, cancel_event)
             elif self.edit_mode:
                 from application.contracts import EditReviewResult
 
@@ -782,10 +1004,10 @@ class GatewayService:
                     # selected cell mapping was generated for this request.
                     from hashlib import sha256
                     for source, fingerprint in (notebook_source_fingerprints or {}).items():
-                        if sha256(source.read_bytes()).hexdigest() != fingerprint:
+                        if source_fingerprint(source) != fingerprint:
                             raise ValueError(
-                                f"Notebook {source.name} changed after cell selection; "
-                                "reselect cells and generate a new proposal before editing."
+                                f"Source {source.name} changed after context preparation; "
+                                "select context again and generate a new proposal before editing."
                             )
                     proposed_edits = self.edit_workflow.parser.parse(result)
                     if not proposed_edits:
@@ -827,7 +1049,7 @@ class GatewayService:
                         message=(
                             f"No files were approved from this edit proposal: {error}\n"
                             "Check that the model returned a complete <AI_EDIT> "
-                            "block with <EDIT>, <MATCH>, <CONTENT> and <REASON> sections."
+                            "block containing the requested JSON edit operations."
                         ),
                     ))
         # Browser-backed failures are converted into typed runtime events by
@@ -835,20 +1057,43 @@ class GatewayService:
 
         return ServiceResult(state=state, response=result, submitted=submitted)
 
-    def _save_memory(self, response: str) -> None:
+    def _save_memory(self, response, documents, policy, request_id, cancel_event):
+        from application.contracts import EditReviewResult
+        outcomes = []
+        successful = True
         try:
-            saved_files = self.memory_saver.save_from_response(response)
-        except ValueError as error:
-            self._notice(f"Memory proposal was rejected: {error}", title="Memory save", severity="warning")
-            return
+            policy.assert_unchanged()
+            proposals = self.memory_saver.prepare(response, documents)
+            for proposal in proposals:
+                if cancel_event.is_set():
+                    break
+                diff = "".join(unified_diff(
+                    proposal.existing_content.splitlines(keepends=True),
+                    proposal.updated_content.splitlines(keepends=True),
+                    fromfile=proposal.relative_path, tofile=proposal.relative_path,
+                ))
+                approved = self.request_edit_approval(
+                    proposal.relative_path,
+                    "Memory addition\nAppend this exact Markdown to registered project memory.",
+                    diff,
+                )
+                if not approved or cancel_event.is_set():
+                    outcomes.append(f"{proposal.relative_path}: REJECTED")
+                    continue
+                try:
+                    outcome = self.memory_saver.apply(
+                        proposal, approved=True, eligibility=self._memory_eligibility(policy),
+                    )
+                    outcomes.append(f"{proposal.relative_path}: "
+                                    + ("APPLIED" if outcome.status == "saved" else "DUPLICATE"))
+                except Exception as error:
+                    successful = False
+                    outcomes.extend((f"{proposal.relative_path}: FAILED", f"  {error}"))
+            message = "\n".join(outcomes) or "No new durable memory entries were proposed."
         except Exception as error:
-            self._notice(f"Could not update project memory: {error}", title="Memory save", severity="error")
-            return
-        if not saved_files:
-            self._notice("No new important information was identified.", title="Memory save")
-            return
-        self._notice(
-            "Memory updated successfully:\n" + "\n".join(f"• {path.name}" for path in saved_files),
-            title="Memory save",
-            severity="information",
-        )
+            successful = False
+            message = f"Memory proposal rejected before writing: {error}. Use /save to regenerate."
+        self.emit_event(EditReviewResult(
+            request_id=request_id, successful=successful, message=message,
+        ))
+        self._notice(message, title="Memory save", severity="information" if successful else "warning")
