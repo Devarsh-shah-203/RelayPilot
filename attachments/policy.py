@@ -233,6 +233,10 @@ def is_inline_fallback_eligible(path: str | Path) -> bool:
 
 def exclusion_reason(path: str | Path, *, root: str | Path | None = None) -> str | None:
     """Return a policy exclusion reason, optionally relative to a bulk workspace root."""
+    from .eligibility import active_exclusion_reason
+    handled, active_reason = active_exclusion_reason(path)
+    if handled:
+        return active_reason
     path = Path(path)
     lower_name = path.name.lower()
     if lower_name in SENSITIVE_EXACT_NAMES:
@@ -259,8 +263,8 @@ def exclusion_reason(path: str | Path, *, root: str | Path | None = None) -> str
         return "binary or unsupported file type"
     if kind == FileKind.NOTEBOOK:
         return "notebook files use the existing cell-aware context workflow"
-    # Archives are valid attachment candidates. Provider compatibility is checked
-    # using the active input's live accept attribute before selection.
+    if kind == FileKind.ARCHIVE:
+        return "pre-existing archives are blocked because their members have not been privacy-checked"
     return None
 
 
