@@ -11,6 +11,7 @@ No file-attachment behavior is implemented in this refactor.
 from __future__ import annotations
 from typing import Callable, List, Optional, Tuple
 from threading import Event
+from urllib.parse import urldefrag
 import logging
 import re
 from playwright.sync_api import Browser, Locator, Page
@@ -70,6 +71,7 @@ class BrowserChat(
         self._active_prompt: Optional[str] = None
         self._active_image_generation = False
         self._last_prompt_verification: dict[str, object] = {}
+        self._request_page_pin = None
 
         self.page = page or self._find_chat_page()
         if self.page is None:
@@ -77,6 +79,57 @@ class BrowserChat(
                 "No browser page is available. Open the target chat page and try again."
             )
 
+
+    def pin_request_page(self) -> Page:
+        """Pin the already connected conversation before any files are staged.
+
+        A different clearly foreground chat is an actionable mismatch, not
+        permission to move a request to that conversation automatically.
+        """
+        try:
+            if self.page.is_closed():
+                raise RuntimeError("The connected Chrome tab was closed. Reconnect to the intended chat before uploading.")
+            candidate = self._find_chat_page()
+            if candidate is not None and candidate != self.page:
+                focused, visible = self._page_attention(candidate)
+                _, selected_visible = self._page_attention(self.page)
+                if focused or (visible and not selected_visible):
+                    raise RuntimeError(
+                        "A different chat tab is active from the one RelayPilot connected to. "
+                        "Activate the intended chat and reconnect before uploading; no files were selected."
+                    )
+            document_identity = self.page.evaluate("performance.timeOrigin")
+            self._request_page_pin = (
+                self.page, urldefrag(self.page.url)[0], document_identity,
+            )
+            return self.page
+        except RuntimeError:
+            raise
+        except Exception as error:
+            raise RuntimeError(
+                "Could not verify the connected Chrome tab. Reconnect before uploading."
+            ) from error
+
+    def validate_request_page(self) -> Page:
+        """Check the pinned page/document without following later focus changes."""
+        pin = self._request_page_pin
+        if pin is None:
+            raise RuntimeError("The request has no verified Chrome tab. Reconnect and retry.")
+        page, url, document_identity = pin
+        try:
+            same_document = (
+                self.page == page and not page.is_closed()
+                and urldefrag(page.url)[0] == url
+                and page.evaluate("performance.timeOrigin") == document_identity
+            )
+        except Exception:
+            same_document = False
+        if not same_document:
+            raise RuntimeError(
+                "The connected chat page changed or closed while this request was being prepared. "
+                "Nothing was submitted. Check staged attachments, reconnect to the intended chat, and retry."
+            )
+        return page
 
     def _click_stop_generation(self) -> bool:
         """Click a visible provider stop control once; never click Send as fallback."""
@@ -335,6 +388,38 @@ class BrowserChat(
         on_response_start: Callable[[], None] | None = None,
         on_response_change: Callable[[ResponseChange], None] | None = None,
     ) -> Tuple[str, str]:
+        """Send using the conversation pinned before attachment staging."""
+        if not isinstance(prompt, str):
+            return "SEND_ERROR", "Prompt must be a string."
+        if not prompt.strip():
+            return "SEND_ERROR", "Prompt cannot be empty."
+        if cancel_event is not None and cancel_event.is_set():
+            return "CANCELLED", ""
+        try:
+            try:
+                if self._request_page_pin is None:
+                    self.pin_request_page()
+                self.validate_request_page()
+            except RuntimeError as error:
+                return "NOT_READY", str(error)
+            return self._send_prompt_on_pinned_page(
+                prompt, cancel_event=cancel_event, on_state=on_state,
+                on_response_start=on_response_start, on_response_change=on_response_change,
+            )
+        finally:
+            # A new conversation URL after a successful send is normal. The
+            # next request must capture its own identity before staging again.
+            self._request_page_pin = None
+
+    def _send_prompt_on_pinned_page(
+        self,
+        prompt: str,
+        *,
+        cancel_event: Event | None = None,
+        on_state: Callable[[str, str | None], None] | None = None,
+        on_response_start: Callable[[], None] | None = None,
+        on_response_change: Callable[[ResponseChange], None] | None = None,
+    ) -> Tuple[str, str]:
         """Send a prompt and return ``(state, response_or_information)``.
 
         A prompt is never blindly inserted a second time and a clicked Send
@@ -536,6 +621,11 @@ class BrowserChat(
             self._clear_composer_if_matches(prompt)
             self._active_prompt = None
             return "CANCELLED", ""
+        try:
+            self.validate_request_page()
+        except RuntimeError as error:
+            self._active_prompt = None
+            return "NOT_READY", str(error)
         submission_confirmed = False
         try:
             send_button.click(timeout=click_timeout_ms)
