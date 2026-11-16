@@ -169,30 +169,63 @@ class AttachmentManager:
         *,
         is_retry: bool = False,
     ) -> None:
+        requested = set(paths)
+        result_map: dict[Path, tuple[AttachmentStatus, str, str]] = {}
+        conflicting: set[Path] = set()
+        result_error: str | None = None
         try:
+            # Iterate inside the guard too: adapters can yield a confirmed result
+            # before a later browser failure. Keep that file's actual outcome.
             results = self.provider.upload_files(paths)
-        except Exception as error:
-            # We cannot know whether the UI accepted files before an exception.
-            for path in paths:
-                records[path].attempts += 1
-                records[path].status = AttachmentStatus.UNKNOWN
-                records[path].message = (
-                    "Provider upload raised an exception; status is uncertain "
-                    f"({type(error).__name__})."
+            for item in results:
+                if not isinstance(item, AttachmentRecord):
+                    result_error = "Provider returned a malformed attachment record."
+                    continue
+                try:
+                    result_path = Path(item.path).expanduser().resolve()
+                except (TypeError, ValueError, OSError):
+                    result_error = "Provider returned an invalid attachment path."
+                    continue
+                if result_path not in requested:
+                    # A result for another file is never evidence for this batch.
+                    continue
+                if result_path in result_map or result_path in conflicting:
+                    conflicting.add(result_path)
+                    result_map.pop(result_path, None)
+                    continue
+                if (not isinstance(item.status, AttachmentStatus)
+                        or not isinstance(item.message, str)
+                        or not isinstance(item.verification_method, str)):
+                    conflicting.add(result_path)
+                    result_error = "Provider returned invalid attachment status/evidence fields."
+                    continue
+                # Copy fields as each result arrives: an adapter must not change
+                # an earlier receipt by reusing its mutable record object.
+                result_map[result_path] = (
+                    item.status,
+                    item.message,
+                    item.verification_method,
                 )
-            return
+        except Exception as error:
+            result_error = (
+                "Provider could not return all upload results; remaining file states are uncertain "
+                f"({type(error).__name__})."
+            )
 
-        result_map = {Path(item.path).expanduser().resolve(): item for item in results}
         for path in paths:
             current = records[path]
             current.attempts += 1
             result = result_map.get(path)
+            if path in conflicting:
+                current.status = AttachmentStatus.UNKNOWN
+                current.message = "Provider returned duplicate or invalid results for this file; upload status is uncertain."
+                current.verification_method = "invalid_provider_result"
+                continue
             if result is None:
                 current.status = AttachmentStatus.UNKNOWN
-                current.message = "Provider did not report this file; upload status is uncertain."
+                current.message = result_error or "Provider did not report this file; upload status is uncertain."
+                current.verification_method = "incomplete_provider_result"
                 continue
-            current.status = result.status
-            current.message = result.message
-            current.verification_method = result.verification_method
+            current.status, current.message, current.verification_method = result
             if is_retry and current.status == AttachmentStatus.FAILED:
                 current.message = f"Retry failed: {current.message}".strip()
