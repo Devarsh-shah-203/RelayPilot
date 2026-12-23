@@ -21,7 +21,7 @@ class EditEngine:
     def apply(self, validated_edit: ValidatedEdit, original_content: str) -> str:
         edit = validated_edit.edit
 
-        if edit.operation in {"create", "modify"}:
+        if edit.operation in {"create", "modify", "replace_file"}:
             return edit.content
 
         if edit.operation == "replace":

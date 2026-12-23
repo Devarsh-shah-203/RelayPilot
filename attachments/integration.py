@@ -221,6 +221,8 @@ def _collect_bulk_files(
     skipped_reasons: dict[str, int],
     excluded_references: list[ExcludedReference] | None = None,
     eligibility_policy=None,
+    *,
+    edit_mode: bool = False,
 ) -> list[tuple[Path, FileKind, str]]:
     """Collect the full eligible inventory before request-wide preflight."""
     workspace_root = _workspace_root(workspace_manager, workspace_id)
@@ -304,6 +306,9 @@ def _collect_bulk_files(
             if kind not in {FileKind.TEXT, FileKind.DOCUMENT, FileKind.IMAGE, FileKind.SPREADSHEET, FileKind.ARCHIVE}:
                 exclude(path, "unsupported/binary file")
                 continue
+            if edit_mode and kind != FileKind.TEXT:
+                exclude(path, "edit-mode bulk selection supports text/source files only")
+                continue
             try:
                 resolved.stat()
             except OSError:
@@ -378,12 +383,9 @@ def plan_referenced_files(
             has_bulk = True
             scope = re.sub(r"(?:^|/)all/?$", "", relative, flags=re.IGNORECASE).strip("/")
             expanded = _collect_bulk_files(
-                workspace_manager, workspace_id, scope, skipped_reasons, excluded_references, eligibility_policy
+                workspace_manager, workspace_id, scope, skipped_reasons, excluded_references, eligibility_policy,
+                edit_mode=edit_mode,
             )
-            if edit_mode and expanded:
-                raise ValueError(
-                    "Bulk references are disabled in EDIT MODE. Select files explicitly so each proposed edit can be reviewed safely."
-                )
             for path, kind, root_relative in expanded:
                 concrete = _normalize_reference(workspace_id, root_relative)
                 char_count = _character_count_for_policy(path, kind)

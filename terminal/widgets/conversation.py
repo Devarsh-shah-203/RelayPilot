@@ -50,6 +50,16 @@ class ConversationView(VerticalScroll):
         self.scroll_end(animate=False)
         return message
 
+    async def add_edit_explanation(self, text: str) -> ConversationMessage:
+        """Display the model's prose separately from the structured diffs."""
+        message = ConversationMessage(
+            "assistant", text, display_label="AI EXPLANATION"
+        )
+        await self.mount(message)
+        await message.finalize_markdown()
+        self.scroll_end(animate=False)
+        return message
+
     async def add_edit_review(
         self, approval_id: str, file_name: str, reason: str, diff: str
     ) -> InlineEditReview:

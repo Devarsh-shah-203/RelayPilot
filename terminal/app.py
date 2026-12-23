@@ -18,6 +18,7 @@ from application.contracts import (
     CommandCompleted,
     CommandFailed,
     EditApprovalRequired,
+    EditExplanationReceived,
     EditModeChanged,
     EditProposalStarted,
     EditReviewResult,
@@ -89,6 +90,7 @@ class RelayPilotApp(App[None]):
         self._edit_request_ids: set[str] = set()
         self._memory_request_ids: set[str] = set()
         self._edit_review_failed_requests: set[str] = set()
+        self._edit_review_skipped_requests: set[str] = set()
         self._user_request_widgets: dict[str, ConversationMessage] = {}
         self._context_widgets: dict[str, ContextReview] = {}
         self._review_widgets: dict[str, InlineEditReview] = {}
@@ -189,6 +191,8 @@ class RelayPilotApp(App[None]):
             review_kind = "Memory" if event.request_id in self._memory_request_ids else "Edit"
             if not event.successful and event.request_id:
                 self._edit_review_failed_requests.add(event.request_id)
+            if event.skipped_operations and event.request_id:
+                self._edit_review_skipped_requests.add(event.request_id)
 
             review_ids = self._review_request_ids.get(event.request_id or "", [])
             if review_ids:
@@ -211,18 +215,25 @@ class RelayPilotApp(App[None]):
                 if message is not None:
                     await message.replace_text(event.message)
 
-            if review_ids and not event.successful:
-                # A later failed write must not hide either earlier successes
-                # or its own actionable error below the individual review cards.
+            batch_rejected = any(
+                status == "REJECTED"
+                for file_statuses in statuses.values()
+                for status in file_statuses
+            ) if review_ids else False
+            if review_ids and (not event.successful or batch_rejected or event.skipped_operations):
+                # Keep batch-wide rejection/rollback outcomes visible below the
+                # per-file cards; a rejected file rejects the complete batch.
                 await self.query_one(ConversationView).add_message("assistant", event.message)
             status_bar.set_request_status(
-                f"{review_kind} review finished" if event.successful
+                f"{review_kind} review finished with skipped operations" if event.successful and event.skipped_operations
+                else f"{review_kind} review finished" if event.successful
                 else f"{review_kind} review has errors; see file outcomes" if review_ids
                 else f"{review_kind} proposal invalid"
             )
             self._set_request_progress(
                 event.request_id,
-                "● Review complete" if event.successful else "● Review has errors",
+                "● Review complete with skips" if event.successful and event.skipped_operations
+                else "● Review complete" if event.successful else "● Review has errors",
             )
             return
 
@@ -280,11 +291,15 @@ class RelayPilotApp(App[None]):
                     if self._review_request_ids.get(event.request_id or "")
                     else f"{review_kind} proposal invalid; no change approved"
                 )
+            elif event.request_id in self._edit_review_skipped_requests:
+                status_bar.set_request_status("Edit review finished with skipped operations")
             else:
                 status_bar.set_request_status(f"Completed · {elapsed:.1f}s")
             self._complete_request_progress(
                 event.request_id,
-                "● Review has errors" if event.request_id in self._edit_review_failed_requests else "✓ Completed",
+                "● Review has errors" if event.request_id in self._edit_review_failed_requests
+                else "● Completed with skips" if event.request_id in self._edit_review_skipped_requests
+                else "✓ Completed",
             )
             self._finish_request(event.request_id)
             return
@@ -375,6 +390,15 @@ class RelayPilotApp(App[None]):
             )
             return
 
+        if isinstance(event, EditExplanationReceived):
+            conversation = self.query_one(ConversationView)
+            if event.is_plain_response:
+                plain_message = await conversation.add_message("assistant", event.text)
+                await plain_message.finalize_markdown()
+            else:
+                await conversation.add_edit_explanation(event.text)
+            return
+
         if isinstance(event, EditApprovalRequired):
             # The old CLI displayed each proposed edit sequentially in the
             # transcript. Keep that readable flow and provide persistent
@@ -462,7 +486,8 @@ class RelayPilotApp(App[None]):
         self._pending_review_request = None
         self.query_one(EditReviewActions).close()
         self.query_one(StatusBar).set_request_status(
-            "Applying approved edit…" if approved else "Edit rejected"
+            "Approved — awaiting batch reviews…" if approved
+            else "Batch rejected — no files changed"
         )
 
     def _abandon_pending_review(self, request_id: str | None, label: str) -> None:
@@ -707,6 +732,7 @@ class RelayPilotApp(App[None]):
         self._edit_request_ids.discard(request_id)
         self._memory_request_ids.discard(request_id)
         self._edit_review_failed_requests.discard(request_id)
+        self._edit_review_skipped_requests.discard(request_id)
         self._request_started_at.pop(request_id, None)
         if self._active_request_id == request_id:
             self._active_request_id = None

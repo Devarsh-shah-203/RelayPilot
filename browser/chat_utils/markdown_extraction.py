@@ -22,12 +22,41 @@ ANSWER_TO_MARKDOWN_JS = r"""root => {
         return text(clone).replace(/\r\n?/g, '\n').trim();
     const inlineTags = new Set(['a', 'span', 'b', 'strong', 'em', 'i', 'u', 's', 'del', 'code', 'small', 'sup', 'sub']);
     const lines = value => String(value || '').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
+    function fenceSource(source, lang = '') {
+        const maxTicks = Math.max(2, ...Array.from(source.matchAll(/`+/g), m => m[0].length));
+        const fence = '`'.repeat(maxTicks + 1);
+        return `${fence}${lang}\n${source}\n${fence}`;
+    }
+    // Some providers render a fenced block as a generic code widget rather
+    // than PRE. A complete edit envelope must never be serialized as an
+    // inline code span, or the language header and wrapping ticks leak into
+    // the explanation. Recognize only an isolated, complete edit widget;
+    // a container that also has real assistant prose is handled normally.
+    function editCodeWidget(el) {
+        const whole = el.textContent || '';
+        if (!/^\s*(?:(?:plain\s*text|text)\s*)?<AI_EDIT\s*>/i.test(whole) ||
+            !/<\/AI_EDIT\s*>\s*$/i.test(whole)) return null;
+        const tag = el.tagName.toLowerCase();
+        const code = tag === 'code' ? el : el.querySelector('code');
+        const pre = !code && (tag === 'pre' ? el : el.querySelector('pre'));
+        const sourceNode = code || pre;
+        if (!sourceNode) return null;
+        const raw = sourceNode.textContent || '';
+        if (!/^\s*<AI_EDIT\s*>[ \t]*\r?\n/i.test(raw) ||
+            !/<\/AI_EDIT\s*>\s*$/i.test(raw)) return null;
+        const start = whole.indexOf(raw);
+        if (start < 0 || !/^\s*(?:(?:plain\s*text|text)\s*)?$/i.test(whole.slice(0, start)) ||
+            whole.slice(start + raw.length).trim()) return null;
+        return fenceSource(raw.replace(/\r\n?/g, '\n').trim(), 'text');
+    }
     function inline(node) {
         if (!node) return '';
         if (node.nodeType === 3) return node.nodeValue.replace(/\u00a0/g, ' ').replace(/[ \t\n]+/g, ' ');
         if (node.nodeType !== 1) return '';
         const tag = node.tagName.toLowerCase();
         if (tag === 'br') return '\n';
+        const editWidget = editCodeWidget(node);
+        if (editWidget !== null) return '\n\n' + editWidget + '\n\n';
         const body = Array.from(node.childNodes).map(inline).join('');
         if (tag === 'strong' || tag === 'b') return body.trim() ? `**${body.trim()}**` : '';
         if (tag === 'em' || tag === 'i') return body.trim() ? `*${body.trim()}*` : '';
@@ -42,6 +71,26 @@ ANSWER_TO_MARKDOWN_JS = r"""root => {
             if (/^https?:\/\//i.test(href) && body.trim()) return `[${body.trim()}](${href})`;
         }
         return body;
+    }
+    // A provider can render an unfenced edit proposal as one paragraph with
+    // literal soft line breaks or <br> nodes. Ordinary Markdown serialization
+    // collapses those text-node newlines, destroying the marker grammar.
+    // Preserve literal text only for a complete, plain-text edit paragraph.
+    // Never guess source that was already transformed into rich Markdown.
+    function literalEditParagraph(el) {
+        function literal(node) {
+            if (node.nodeType === 3) return node.nodeValue;
+            if (node.nodeType !== 1) return null;
+            const tag = node.tagName.toLowerCase();
+            if (tag === 'br') return '\n';
+            if (tag !== 'p' && tag !== 'span') return null;
+            const parts = Array.from(node.childNodes).map(literal);
+            return parts.some(part => part === null) ? null : parts.join('');
+        }
+        const source = literal(el);
+        if (source === null || !/^\s*<AI_EDIT>[ \t]*\r?\n/i.test(source) ||
+            !/^[ \t]*<\/AI_EDIT>\s*$/im.test(source)) return null;
+        return source.replace(/\r\n?/g, '\n');
     }
     function table(el) {
         const rows = Array.from(el.querySelectorAll('tr')).map(row =>
@@ -63,15 +112,17 @@ ANSWER_TO_MARKDOWN_JS = r"""root => {
         if (el.nodeType === 3) return lines(el.nodeValue || '');
         if (el.nodeType !== 1) return '';
         const tag = el.tagName.toLowerCase();
+        const editWidget = editCodeWidget(el);
+        if (editWidget !== null) return editWidget;
         if (tag === 'pre') {
             const code = el.querySelector('code');
-            const source = text(code || el).replace(/\r\n?/g, '\n').replace(/\n$/, '');
+            // Code blocks are raw source transport; do not normalize NBSPs,
+            // tabs or trailing spaces as we do for ordinary prose.
+            const source = (code || el).textContent.replace(/\r\n?/g, '\n').replace(/\n$/, '');
             const className = code?.getAttribute('class') || '';
             const lang = code?.getAttribute('data-language') || el.getAttribute('data-language') ||
                 (className.match(/(?:language|lang)-([\w+#.-]+)/) || [])[1] || '';
-            const maxTicks = Math.max(2, ...Array.from(source.matchAll(/`+/g), m => m[0].length));
-            const fence = '`'.repeat(maxTicks + 1);
-            return `${fence}${lang}\n${source}\n${fence}`;
+            return fenceSource(source, lang);
         }
         if (tag === 'table') return table(el);
         if (/^h[1-6]$/.test(tag)) return '#'.repeat(Number(tag[1])) + ' ' + lines(inline(el));
@@ -97,7 +148,11 @@ ANSWER_TO_MARKDOWN_JS = r"""root => {
             const body = lines(children(el));
             return body.split('\n').map(line => '> ' + line).join('\n');
         }
-        if (tag === 'p') return lines(inline(el));
+        if (tag === 'p') {
+            const code = el.querySelector('code');
+            if (code && editCodeWidget(code) !== null) return inline(el).trim();
+            return literalEditParagraph(el) ?? lines(inline(el));
+        }
         if (tag === 'br') return '\n';
         if (inlineTags.has(tag)) return inline(el);
         return children(el);
@@ -110,6 +165,8 @@ ANSWER_TO_MARKDOWN_JS = r"""root => {
             if (child.nodeType === 3) { inlinePart += child.nodeValue || ''; continue; }
             if (child.nodeType !== 1) continue;
             const tag = child.tagName.toLowerCase();
+            const editWidget = editCodeWidget(child);
+            if (editWidget !== null) { flush(); parts.push(editWidget); continue; }
             if (inlineTags.has(tag)) { inlinePart += inline(child); continue; }
             if (tag === 'br') { inlinePart += '\n'; continue; }
             flush();
@@ -119,5 +176,7 @@ ANSWER_TO_MARKDOWN_JS = r"""root => {
         flush();
         return parts.join('\n\n');
     }
-    return lines(block(clone));
+    // Do not strip spaces before interior newlines: fenced source and edit
+    // anchors may rely on precisely those characters.
+    return block(clone).trim();
 }"""

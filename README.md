@@ -204,7 +204,7 @@ RelayPilot opens a full-screen Textual terminal. Press **Enter to send** and **S
 
 ### Edit review in the terminal
 
-When `/edit` is enabled, model-generated `<AI_EDIT>` protocol text is **not** displayed as a normal assistant answer. RelayPilot keeps the raw response internally, validates it with the existing edit parser and validator, and opens a scrollable diff-review dialog for each proposed change. Use Approve/Reject (buttons or `A`/`R`). The applied/rejected outcome, or a parsing/validation error, remains visible in the conversation. Invalid proposals are never auto-applied. JSON edit framing preserves HTML and literal protocol markers; operations on the same file are staged into one final diff and one guarded write.
+When `/edit` is enabled, model-generated `<AI_EDIT>` protocol text is **not** displayed as a normal assistant answer. RelayPilot keeps the raw response internally, validates it with the existing edit parser and validator, and opens a scrollable diff-review dialog for each proposed change. Use Approve/Reject (buttons or `A`/`R`). The applied/rejected outcome, or a parsing/validation error, remains visible in the conversation. Invalid proposals are never auto-applied. Edit Engine V2 uses FILE/marker blocks, not JSON edit envelopes; native JSON file content remains supported. Full instructions refresh every five edit requests, with a short format reminder on every edit request. Operations on the same file are staged into one final diff and one guarded write; ambiguous or missing MATCH operations are skipped individually.
 
 ### Project name and configuration migration
 

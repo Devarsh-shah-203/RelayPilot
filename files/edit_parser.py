@@ -12,10 +12,24 @@ EDIT_BLOCK_PATTERN = re.compile(
 EDIT_PATTERN = re.compile(
     r"<EDIT\s*>(.*?)</EDIT\s*>", re.DOTALL | re.IGNORECASE
 )
+FENCED_EDIT_BLOCK_PATTERN = re.compile(
+    r"(?:^[ \t]*Plain[ \t]+text[ \t]*\r?\n(?:[ \t]*\r?\n)*)?"
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\r\n]*\r?\n"
+    r"[ \t]*<AI_EDIT\s*>.*?</AI_EDIT\s*>[ \t]*\r?\n"
+    r"[ \t]*(?P=fence)[ \t]*\r?$",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
+INLINE_WRAPPED_EDIT_BLOCK_PATTERN = re.compile(
+    r"(?:^[ \t]*Plain[ \t]+text[ \t]*\r?\n(?:[ \t]*\r?\n)*)?"
+    r"^[ \t]*(?P<ticks>`+)[ \t]*<AI_EDIT\s*>.*?</AI_EDIT\s*>"
+    r"[ \t]*(?P=ticks)[ \t]*\r?$",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
 
 ALLOWED_OPERATIONS = {
     "create",
     "modify",
+    "replace_file",
     "replace",
     "insert_before",
     "insert_after",
@@ -36,7 +50,7 @@ class FileEdit:
     file: str
     match: str
     content: str
-    reason: str
+    reason: str = "Proposed changes"
     cell_index: int | None = None
     cell_type: str | None = None
     position: str | None = None
@@ -51,9 +65,15 @@ class EditParser:
 
         if len(response) > 16 * 1024 * 1024:
             raise ValueError("Edit response exceeds the 16 MiB protocol limit.")
+        if "\x00" in response:
+            raise ValueError("Edit response must not contain NUL characters.")
         opening = re.search(r"<AI_EDIT\s*>", response, re.IGNORECASE)
-        if opening is not None and response[opening.end():].lstrip().startswith("{"):
-            return self._parse_json_block(response, opening)
+        if opening is not None and response[opening.end():].lstrip().startswith(("{", "[")):
+            raise ValueError(
+                "JSON edit envelopes are not supported. Return one <AI_EDIT> block "
+                "using FILE: and <<<CREATE>>>, <<<MATCH>>> with BEFORE/AFTER/REPLACE, "
+                "or <<<REPLACE_FILE>>>, followed by <<<END>>>."
+            )
 
         ai_edit_match = EDIT_BLOCK_PATTERN.search(response)
         if not ai_edit_match:
@@ -67,12 +87,27 @@ class EditParser:
 
         if (len(re.findall(r"<AI_EDIT\s*>", response, re.IGNORECASE)) != 1
                 or len(re.findall(r"</AI_EDIT\s*>", response, re.IGNORECASE)) != 1):
-            raise ValueError("Ambiguous legacy AI_EDIT delimiters; use JSON edit protocol version 2.")
+            raise ValueError("The response must contain exactly one complete <AI_EDIT> block.")
 
-        raw_block = self._repair_unambiguous_missing_edit_closers(ai_edit_match.group(1))
+        raw_block = ai_edit_match.group(1)
+        if re.search(
+            r"(?im)^[ \t]*<<<(?:MATCH|BEFORE|AFTER|REPLACE|REPLACE_FILE|CREATE|END)>>>[ \t]*\r?$",
+            raw_block,
+        ):
+            return self._parse_marker_block(raw_block)
+
+        if re.match(r"\s*FILE\s*:", raw_block, re.IGNORECASE):
+            raise ValueError(
+                "Edit markers are not on separate lines. The edit block lost its "
+                "line breaks or is malformed; no source was changed."
+            )
+
+        # Backward compatibility for proposals generated with the previous
+        # tag-based contract (including existing notebook cell operations).
+        # The active prompt uses marker-based V2; JSON envelopes are rejected.
         edit_blocks = EDIT_PATTERN.findall(raw_block)
         if not edit_blocks:
-            raise ValueError("No <EDIT> blocks found inside <AI_EDIT>.")
+            raise ValueError("No supported FILE/marker operations found inside <AI_EDIT>.")
 
         open_count = len(re.findall(r"<EDIT\s*>", raw_block, re.IGNORECASE))
         close_count = len(re.findall(r"</EDIT\s*>", raw_block, re.IGNORECASE))
@@ -138,105 +173,149 @@ class EditParser:
 
 
     @staticmethod
-    def _json_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate JSON edit field: {key}.")
-            result[key] = value
-        return result
-
-    def _parse_json_block(self, response, opening):
-        """Decode JSON before looking for the end marker, including literal tags."""
-        offset = opening.end()
-        while offset < len(response) and response[offset].isspace():
-            offset += 1
-        try:
-            payload, end = __import__("json").JSONDecoder(
-                object_pairs_hook=self._json_object,
-                parse_constant=lambda value: (_ for _ in ()).throw(
-                    ValueError(f"Invalid JSON constant: {value}.")
-                ),
-            ).raw_decode(response, offset)
-        except (ValueError, RecursionError) as error:
-            raise ValueError(f"Invalid JSON edit payload: {error}") from error
-        closing = re.match(r"\s*</AI_EDIT\s*>", response[end:], re.IGNORECASE)
-        if closing is None:
-            raise ValueError("JSON edit payload must be followed by </AI_EDIT>.")
-        remainder = response[:opening.start()] + response[end + closing.end():]
-        if re.search(r"</?AI_EDIT\s*>", remainder, re.IGNORECASE):
-            raise ValueError("Multiple or malformed <AI_EDIT> blocks are not allowed.")
-        if not isinstance(payload, dict) or set(payload) != {"version", "edits"}:
-            raise ValueError("JSON edit payload requires exactly version and edits.")
-        if type(payload["version"]) is not int or payload["version"] != 2:
-            raise ValueError("Unsupported JSON edit protocol version; expected 2.")
-        entries = payload["edits"]
-        if not isinstance(entries, list) or not entries or len(entries) > 1000:
-            raise ValueError("JSON edits must be a non-empty array with at most 1000 operations.")
-        parsed = []
-        required = {"operation", "file", "match", "content", "reason"}
-        optional = {"cell_index", "cell_type", "position"}
-        for index, entry in enumerate(entries):
-            if not isinstance(entry, dict) or not required <= set(entry) or set(entry) - required - optional:
-                raise ValueError(f"Edit {index}: invalid or missing JSON fields.")
-            for field in required:
-                if not isinstance(entry[field], str) or "\x00" in entry[field]:
-                    raise ValueError(f"Edit {index}: {field} must be a string without NUL.")
-            operation = entry["operation"].strip().lower()
-            file = entry["file"].strip()
-            reason = entry["reason"].strip()
-            if operation not in ALLOWED_OPERATIONS:
-                raise ValueError(f"Edit {index}: unsupported operation '{operation}'.")
-            if not file or not reason:
-                raise ValueError(f"Edit {index}: file and reason must not be empty.")
-            cell_index = entry.get("cell_index")
-            if "cell_index" in entry and (type(cell_index) is not int or cell_index < 0):
-                raise ValueError(f"Edit {index}: cell_index must be a zero-based non-negative integer.")
-            for field in ("cell_type", "position"):
-                if field in entry and not isinstance(entry[field], str):
-                    raise ValueError(f"Edit {index}: {field} must be a string.")
-            cell_type = entry.get("cell_type")
-            position = entry.get("position")
-            self._validate_operation_metadata(
-                index=index, operation=operation, cell_index=cell_index,
-                cell_type=cell_type, position=position,
-            )
-            # JSON strings contain exact source data. Never strip a fence from
-            # a Markdown file/cell whose actual content happens to be fenced.
-            parsed.append(FileEdit(
-                operation, file, entry["match"], entry["content"], reason,
-                cell_index, cell_type, position,
-            ))
-        return parsed
+    def contains_edit_block(response: str) -> bool:
+        """Return whether the response appears to contain an edit envelope."""
+        return bool(re.search(r"<AI_EDIT\s*>", response or "", re.IGNORECASE))
 
     @staticmethod
-    def _repair_unambiguous_missing_edit_closers(raw_block: str) -> str:
-        """Repair only missing </EDIT> tags after a completed REASON section.
+    def extract_explanation(response: str) -> str:
+        """Preserve natural-language text while excluding every edit envelope.
 
-        Some model responses omit an operation's closing </EDIT> and start the
-        next <EDIT>, or close the outer AI_EDIT block immediately after
-        </REASON>. When the REASON section is already closed at either boundary,
-        the intended boundary is unambiguous. Incomplete MATCH/CONTENT/REASON
-        sections are not repaired; the normal parser rejects them.
+        If no block was returned, the complete response is ordinary assistant
+        text. If a block is incomplete, only text before its opening marker is
+        considered safe explanatory text. Multiple blocks are removed here but
+        remain a parser error; their contents are never rendered as prose.
         """
-        # If a completed operation is followed directly by a new operation,
-        # supply the missing close. Leave already well-formed operations alone.
-        raw_block = re.sub(
-            r"(</REASON\s*>)(?=\s*<EDIT\s*>)",
-            r"\1\n</EDIT>",
-            raw_block,
-            flags=re.IGNORECASE,
-        )
+        if not isinstance(response, str):
+            return ""
+        if not re.search(r"<AI_EDIT\s*>", response, re.IGNORECASE):
+            return response.strip()
 
-        # EDIT_BLOCK_PATTERN removes the outer closing tag before this helper
-        # runs, so the final incomplete operation ends at the end of raw_block.
-        raw_block = re.sub(
-            r"(</REASON\s*>)(\s*)$",
-            r"\1\n</EDIT>\2",
-            raw_block,
-            flags=re.IGNORECASE,
-        )
-        return raw_block
+        # The outer code fence is presentation only. Remove it with the edit
+        # block, but keep other code fences in the natural-language response.
+        explanation = FENCED_EDIT_BLOCK_PATTERN.sub("", response)
+        # Older/generic browser renderers may serialize a whole edit widget
+        # as inline code. Remove only that paired transport wrapper, optionally
+        # including its adjacent language label, not arbitrary prose/backticks.
+        explanation = INLINE_WRAPPED_EDIT_BLOCK_PATTERN.sub("", explanation)
+        explanation = EDIT_BLOCK_PATTERN.sub("", explanation)
+        incomplete = re.search(r"<AI_EDIT\s*>", explanation, re.IGNORECASE)
+        if incomplete is not None:
+            explanation = explanation[:incomplete.start()]
+        explanation = re.sub(r"(?:\r?\n){3,}", "\n\n", explanation)
+        return explanation.strip()
+
+    def _parse_marker_block(self, raw_block: str) -> list[FileEdit]:
+        """Parse the language-neutral FILE/MATCH/operation marker grammar.
+
+        Markers are recognized only when they occupy a complete line. Payload
+        text is otherwise copied verbatim. Delimiter collisions inside payloads
+        are a separately deferred protocol problem.
+        """
+        lines = raw_block.splitlines(keepends=True)
+        edits: list[FileEdit] = []
+        index = 0
+
+        def line_value(position: int) -> str:
+            return lines[position].rstrip("\r\n").strip()
+
+        def marker(position: int) -> str | None:
+            value = line_value(position).upper()
+            if value.startswith("<<<") and value.endswith(">>>"):
+                return value
+            return None
+
+        def skip_blank(position: int) -> int:
+            while position < len(lines) and not line_value(position):
+                position += 1
+            return position
+
+        def collect(position: int, stop_markers: set[str]) -> tuple[str, int, str | None]:
+            start = position
+            while position < len(lines):
+                current_marker = marker(position)
+                if current_marker in stop_markers:
+                    return "".join(lines[start:position]), position, current_marker
+                position += 1
+            return "".join(lines[start:position]), position, None
+
+        while True:
+            index = skip_blank(index)
+            if index >= len(lines):
+                break
+            header = line_value(index)
+            file_match = re.fullmatch(r"FILE\s*:\s*(.*?)\s*", header, re.IGNORECASE)
+            if file_match is None or not file_match.group(1):
+                raise ValueError(
+                    f"Edit {len(edits)}: expected a FILE: workspaceId/relative/path header."
+                )
+            file_name = file_match.group(1).strip()
+            index += 1
+            index = skip_blank(index)
+            if index >= len(lines):
+                raise ValueError(f"Edit {len(edits)} ({file_name}): missing operation marker.")
+
+            operation_marker = marker(index)
+            if operation_marker == "<<<MATCH>>>":
+                index += 1
+                match_text, index, boundary = collect(
+                    index, {"<<<BEFORE>>>", "<<<AFTER>>>", "<<<REPLACE>>>", "<<<END>>>"}
+                )
+                match_text = self._remove_marker_separator_newline(match_text)
+                if boundary not in {"<<<BEFORE>>>", "<<<AFTER>>>", "<<<REPLACE>>>"}:
+                    raise ValueError(
+                        f"Edit {len(edits)} ({file_name}): MATCH must be followed by BEFORE, AFTER, or REPLACE."
+                    )
+                index += 1
+                content, index, ending = collect(index, {"<<<END>>>"})
+                content = self._remove_marker_separator_newline(content)
+                if ending != "<<<END>>>":
+                    raise ValueError(f"Edit {len(edits)} ({file_name}): missing <<<END>>>.")
+                operation = {
+                    "<<<BEFORE>>>": "insert_before",
+                    "<<<AFTER>>>": "insert_after",
+                    "<<<REPLACE>>>": "replace",
+                }[boundary]
+                if not match_text:
+                    raise ValueError(f"Edit {len(edits)} ({file_name}): MATCH cannot be empty.")
+                reason = "Proposed localized change"
+            elif operation_marker in {"<<<CREATE>>>", "<<<REPLACE_FILE>>>"}:
+                index += 1
+                content, index, ending = collect(index, {"<<<END>>>"})
+                content = self._remove_marker_separator_newline(content)
+                if ending != "<<<END>>>":
+                    raise ValueError(f"Edit {len(edits)} ({file_name}): missing <<<END>>>.")
+                operation = "create" if operation_marker == "<<<CREATE>>>" else "replace_file"
+                match_text = ""
+                reason = "New file request" if operation == "create" else "Complete file replacement"
+            else:
+                raise ValueError(
+                    f"Edit {len(edits)} ({file_name}): unsupported or missing operation marker."
+                )
+
+            edits.append(FileEdit(
+                operation=operation,
+                file=file_name,
+                match=match_text,
+                content=content,
+                reason=reason,
+            ))
+            if len(edits) > 1000:
+                raise ValueError("An AI_EDIT block cannot contain more than 1000 operations.")
+            index += 1  # consume <<<END>>>
+
+        if not edits:
+            raise ValueError("The <AI_EDIT> block contains no file operations.")
+        return edits
+
+    @staticmethod
+    def _remove_marker_separator_newline(value: str) -> str:
+        """Remove the single line break used to separate payload from a marker."""
+        if value.endswith("\r\n"):
+            return value[:-2]
+        if value.endswith(("\n", "\r")):
+            return value[:-1]
+        return value
 
     @staticmethod
     def _extract_field(block: str, field_name: str, index: int) -> str:
@@ -300,7 +379,7 @@ class EditParser:
         closing_count = len(re.findall(rf"</{re.escape(section_name)}\s*>", block, re.IGNORECASE))
         if opening_count != 1 or closing_count != 1:
             raise ValueError(
-                f"Edit {index}: ambiguous legacy <{section_name}> delimiter; use JSON edit protocol version 2."
+                f"Edit {index}: ambiguous legacy <{section_name}> delimiter; use the current FILE/marker edit protocol."
             )
         matches = list(pattern.finditer(block))
         if len(matches) != 1:

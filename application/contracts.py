@@ -282,6 +282,14 @@ class MemoryProposalStarted(RuntimeEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class EditExplanationReceived(RuntimeEvent):
+    """Natural-language text outside the structured AI_EDIT payload."""
+
+    text: str
+    is_plain_response: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class EditReviewResult(RuntimeEvent):
     """Persistent review result for a structured edit request.
 
@@ -291,6 +299,7 @@ class EditReviewResult(RuntimeEvent):
 
     successful: bool
     message: str
+    skipped_operations: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +355,7 @@ RuntimeEventType: TypeAlias = (
     | EditModeChanged
     | EditProposalStarted
     | MemoryProposalStarted
+    | EditExplanationReceived
     | EditReviewResult
     | EditApprovalRequired
     | UserInputRequested

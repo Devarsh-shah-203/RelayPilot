@@ -1,9 +1,10 @@
-"""Stage complete per-file proposals before requesting approval or writing."""
+"""Stage, review and apply complete language-independent edit batches."""
+
 from collections import OrderedDict
 import difflib
 
 from files.edit_parser import EditParser, NOTEBOOK_OPERATIONS
-from files.edit_validator import EditValidator
+from files.edit_validator import EditValidator, MatchResolutionError
 from files.edit_engine import EditEngine
 from files.diff_generator import DiffGenerator
 from files.notebook_diff import NotebookDiffFormatter
@@ -12,116 +13,184 @@ from files.writer import FileWriter
 
 
 class EditWorkflow:
-    """One snapshot, final diff, approval and reviewed write per canonical file."""
+    """Validate sequential in-memory edits and require approval for the whole batch."""
 
     def __init__(self, workspace_manager, approval_function, target_workspace_id=None):
         self.parser = EditParser()
         self.structured_edit_adapter = StructuredEditAdapter()
-        self.validator = EditValidator(workspace_manager, structured_edit_adapter=self.structured_edit_adapter)
+        self.validator = EditValidator(
+            workspace_manager,
+            structured_edit_adapter=self.structured_edit_adapter,
+        )
         self.engine = EditEngine(self.structured_edit_adapter)
         self.diff_generator = DiffGenerator()
         self.notebook_diff_formatter = NotebookDiffFormatter()
         self.writer = FileWriter()
+        self.workspace_manager = workspace_manager
         self.approval_function = approval_function
         self.target_workspace_id = target_workspace_id
+        self.applied_sources = {}
 
-    @staticmethod
-    def _changed_span(original, proposed, validated):
-        """Locate the operation's actual splice without shifting repeated text."""
-        operation = validated.edit.operation
-        start, end = validated.match_start, validated.match_end
-        if operation == "insert_start":
-            start = end = 0
-        elif operation == "insert_end":
-            start = end = len(original)
-        elif operation in {"insert_before", "insert_after"}:
-            line_start = original.rfind("\n", 0, start) + 1
-            on_line_start = not original[line_start:start].strip(" \t")
-            if operation == "insert_before":
-                start = end = line_start if on_line_start else start
-            else:
-                if on_line_start and end < len(original) and original[end] == "\n":
-                    end += 1
-                start = end
-        replacement_end = len(proposed) - (len(original) - end)
-        if proposed[:start] != original[:start] or proposed[replacement_end:] != original[end:]:
-            raise ValueError("Text operation changed data outside its validated span.")
-        return start, end, proposed[start:replacement_end]
-
-    def _apply_text_batch(self, original, validated_edits):
-        if len(validated_edits) == 1:
-            return self.engine.apply(validated_edits[0], original)
-        if any(v.edit.operation in {"create", "modify"} for v in validated_edits):
-            raise ValueError("CREATE or whole-file MODIFY cannot be combined with another edit of the same file.")
-        changes = []
-        for validated in validated_edits:
-            proposed = self.engine.apply(validated, original)
-            if proposed == original:
-                continue
-            start, end, replacement = self._changed_span(original, proposed, validated)
-            for previous_start, previous_end, _ in changes:
-                if start == end and previous_start == previous_end:
-                    conflict = start == previous_start
-                elif start == end:
-                    conflict = previous_start < start < previous_end
-                elif previous_start == previous_end:
-                    conflict = start < previous_start < end
-                else:
-                    conflict = max(start, previous_start) < min(end, previous_end)
-                if conflict:
-                    raise ValueError(
-                        f"Overlapping edits in {validated.edit.file}; propose one combined change."
-                    )
-            changes.append((start, end, replacement))
-        result = original
-        # Right-to-left splices retain the original coordinate system. At the
-        # same boundary a replacement runs before an adjacent insertion.
-        for start, end, replacement in sorted(changes, key=lambda item: (item[0], item[1]), reverse=True):
-            result = result[:start] + replacement + result[end:]
-        return result
-
-    def run(self, response):
-        edits = self.parser.parse(response)
-        if not edits:
-            raise ValueError("The model returned no edits.")
+    def _stage_groups(self, edits):
         self.validator.target_workspace_id = self.target_workspace_id
         groups = OrderedDict()
-        for edit in edits:
-            validated = self.validator.validate(edit)
-            key = validated.path
-            group = groups.get(key)
-            if group is None:
-                group = groups[key] = {
-                    "path": key, "validated": validated, "original": validated.original_text,
-                    "file_display": edit.file, "edits": [], "validated_edits": [],
-                }
-            else:
-                if edit.operation == "create" or group["edits"][0].operation == "create":
-                    raise ValueError(f"Duplicate or conflicting CREATE target: {edit.file}")
-                first = group["validated"]
-                if (validated.original_bytes != first.original_bytes
-                        or validated.safe_target.file_identity != first.safe_target.file_identity):
-                    raise RuntimeError(f"File changed while staging its edits: {edit.file}")
-                if (edit.operation in NOTEBOOK_OPERATIONS) != (group["edits"][0].operation in NOTEBOOK_OPERATIONS):
-                    raise ValueError(f"Cannot mix notebook and text operations: {edit.file}")
-            group["edits"].append(edit)
-            group["validated_edits"].append(validated)
+        skipped = OrderedDict()
 
-        # Finish validation and every final diff before any file is approved.
-        # A failed later operation on a target can never leave partial changes.
+        def record_skip(key, number, edit, error):
+            skipped.setdefault(key, []).append({
+                "number": number,
+                "file": edit.file,
+                "operation": edit.operation,
+                "anchor": " ".join(edit.match.splitlines()[:2])[:160],
+                "message": str(error),
+            })
+
+        for number, edit in enumerate(edits, 1):
+            if edit.operation not in NOTEBOOK_OPERATIONS and edit.operation not in {
+                "create", "modify", "replace_file", "replace",
+                "insert_before", "insert_after", "insert_start", "insert_end",
+            }:
+                raise ValueError(f"Unsupported edit operation: {edit.operation}")
+
+            if edit.operation in NOTEBOOK_OPERATIONS:
+                validated = self.validator.validate(edit)
+                key = validated.path.resolve()
+                group = groups.get(key)
+                if group is None:
+                    original = validated.original_text
+                    group = groups[key] = {
+                        "path": key,
+                        "validated": validated,
+                        "original": original,
+                        "working": original,
+                        "file_display": edit.file,
+                        "edits": [],
+                        "creating": False,
+                        "notebook": True,
+                    }
+                elif not group["notebook"]:
+                    raise ValueError(f"Cannot mix notebook and text operations: {edit.file}")
+                else:
+                    first = group["validated"]
+                    if (
+                        validated.original_bytes != first.original_bytes
+                        or validated.safe_target.file_identity != first.safe_target.file_identity
+                    ):
+                        raise RuntimeError(f"File changed while staging its notebook edits: {edit.file}")
+                group["edits"].append(edit)
+                continue
+
+            group = None
+            # Resolve aliases through their canonical target path, so a file
+            # referenced through overlapping registered workspaces is reviewed once.
+            if edit.operation == "create":
+                validated = self.validator.validate(edit)
+                key = validated.path.resolve()
+                group = groups.get(key)
+                if group is not None:
+                    raise ValueError(f"Duplicate or conflicting CREATE target: {edit.file}")
+                original = ""
+                group = groups[key] = {
+                    "path": key,
+                    "validated": validated,
+                    "original": original,
+                    "working": original,
+                    "file_display": edit.file,
+                    "edits": [],
+                    "creating": True,
+                    "notebook": False,
+                }
+                current_validated = validated
+            else:
+                # Locate an existing staged group without validating MATCH
+                # against disk: later MATCH text is intentionally allowed to
+                # refer to content introduced by an earlier in-memory edit.
+                from files.safe_paths import prepare_target
+                try:
+                    candidate_target = prepare_target(
+                        self.workspace_manager,
+                        edit.file,
+                        selected_workspace_id=self.target_workspace_id,
+                        creating=False,
+                    )
+                    candidate_is_created = False
+                except FileNotFoundError:
+                    candidate_target = prepare_target(
+                        self.workspace_manager,
+                        edit.file,
+                        selected_workspace_id=self.target_workspace_id,
+                        creating=True,
+                    )
+                    candidate_is_created = True
+                key = candidate_target.path.resolve()
+                group = groups.get(key)
+                if group is None:
+                    if candidate_is_created:
+                        raise FileNotFoundError(f"Edit target does not exist: {edit.file}")
+                    try:
+                        validated = self.validator.validate(edit)
+                    except MatchResolutionError as error:
+                        record_skip(key, number, edit, error)
+                        continue
+                    original = validated.original_text
+                    group = groups[key] = {
+                        "path": key,
+                        "validated": validated,
+                        "original": original,
+                        "working": original,
+                        "file_display": edit.file,
+                        "edits": [],
+                        "creating": False,
+                        "notebook": False,
+                    }
+                    current_validated = validated
+                else:
+                    if group["notebook"]:
+                        raise ValueError(f"Cannot mix notebook and text operations: {edit.file}")
+                    if candidate_is_created != group["creating"]:
+                        raise RuntimeError(f"File state changed while staging operations: {edit.file}")
+                    if group["creating"]:
+                        raise ValueError("CREATE must be the only operation for a new file.")
+                    if edit.operation == "modify" or any(
+                        previous.operation == "modify" for previous in group["edits"]
+                    ):
+                        raise ValueError("CREATE or whole-file MODIFY cannot be combined with another edit of the same file.")
+                    if edit.operation in {"insert_start", "insert_end"} and any(
+                        previous.operation == edit.operation for previous in group["edits"]
+                    ):
+                        raise ValueError(f"Overlapping {edit.operation} operations require one combined change.")
+                    # Revalidate against the current in-memory result. The
+                    # original disk snapshot remains pinned for the final write.
+                    try:
+                        current_validated = self.validator.validate_against_content(
+                            edit,
+                            safe_target=group["validated"].safe_target,
+                            original_bytes=group["validated"].original_bytes,
+                            current_content=group["working"],
+                            created=group["creating"],
+                        )
+                    except MatchResolutionError as error:
+                        record_skip(key, number, edit, error)
+                        continue
+
+            group["edits"].append(edit)
+            group["working"] = self.engine.apply(current_validated, group["working"])
+
+        return groups, skipped
+
+    def _build_staged_reviews(self, groups, skipped, source_notices=None):
         staged = []
         for group in groups.values():
-            original = group["original"]
-            creating = group["edits"][0].operation == "create"
-            notebook = group["edits"][0].operation in NOTEBOOK_OPERATIONS
-            if notebook:
-                proposed = self.engine.apply_structured_batch(group["path"], original, group["edits"])
+            if group["notebook"]:
+                proposed = self.engine.apply_structured_batch(
+                    group["path"], group["original"], group["edits"]
+                )
                 diff = self.notebook_diff_formatter.generate(
-                    original, proposed, group["file_display"], group["edits"]
+                    group["original"], proposed, group["file_display"], group["edits"]
                 )
             else:
-                proposed = self._apply_text_batch(original, group["validated_edits"])
-                if creating:
+                proposed = group["working"]
+                if group["creating"]:
                     diff = "".join(difflib.unified_diff(
                         [], proposed.splitlines(keepends=True),
                         fromfile="/dev/null", tofile=f"b/{group['file_display']}",
@@ -129,25 +198,214 @@ class EditWorkflow:
                     if not diff:
                         diff = f"--- /dev/null\n+++ b/{group['file_display']}\n(New empty file)\n"
                 else:
-                    diff = self.diff_generator.generate(original, proposed, group["file_display"])
+                    diff = self.diff_generator.generate(
+                        group["original"], proposed, group["file_display"]
+                    )
             if not diff:
                 raise ValueError(f"Edit produced no changes: {group['file_display']}")
-            reason = (group["edits"][0].reason if len(group["edits"]) == 1
-                      else "\n".join(f"- {e.reason}" for e in group["edits"]))
-            if creating:
-                reason = f"New file request\n{reason}"
-            staged.append({**group, "proposed": proposed, "diff": diff, "reason": reason, "creating": creating})
 
-        results = []
+            reasons = [
+                edit.reason.strip()
+                for edit in group["edits"]
+                if edit.reason and edit.reason.strip() not in {
+                    "Proposed changes", "Proposed localized change", "Complete file replacement"
+                }
+            ]
+            reason = "\n".join(f"- {item}" for item in reasons) if reasons else "Proposed changes"
+            if group["creating"]:
+                reason = f"New file request\n{reason}"
+            notice = (source_notices or {}).get(group["path"])
+            if notice:
+                if any(edit.operation == "replace_file" for edit in group["edits"]):
+                    notice += " REPLACE_FILE replaces the entire file without a MATCH anchor."
+                reason += "\n" + notice
+            if skipped.get(group["path"]):
+                reason += (
+                    f"\n{len(group['edits'])} valid operation(s); "
+                    f"{len(skipped[group['path']])} skipped due to unresolved MATCH. "
+                    "Only the valid changes appear in this diff."
+                )
+            staged.append({**group, "proposed": proposed, "diff": diff, "reason": reason})
+        if not staged:
+            raise ValueError("The model returned no edit operations.")
+        return staged
+
+    def _preflight_batch(self, staged):
+        """Check every original snapshot and CREATE destination before writing any file."""
+        from files.safe_paths import prepare_target, safe_read_bytes
+
         for group in staged:
+            validated = group["validated"]
+            target = validated.safe_target
+            if target is None:
+                raise ValueError("A safe workspace target is required for every proposed file.")
+            if group["creating"]:
+                fresh = prepare_target(
+                    self.workspace_manager,
+                    group["file_display"],
+                    selected_workspace_id=self.target_workspace_id,
+                    creating=True,
+                )
+                if (
+                    fresh.root_identity != target.root_identity
+                    or fresh.parent_identities != target.parent_identities
+                    or fresh.path.resolve() != target.path.resolve()
+                ):
+                    raise RuntimeError(
+                        f"The CREATE destination changed after review began: {group['file_display']}"
+                    )
+            else:
+                current = safe_read_bytes(target)
+                if current != validated.original_bytes:
+                    raise RuntimeError(
+                        f"File changed after its diff was reviewed: {group['file_display']}. "
+                        "The complete batch was not written."
+                    )
+
+    def _rollback_written(self, attempted):
+        """Restore only files that still contain the exact bytes written by this batch."""
+        from files.safe_paths import safe_read_bytes, safe_remove_created_file, safe_write_bytes
+
+        failures = []
+        for group in reversed(attempted):
+            validated = group["validated"]
+            target = validated.safe_target
+            expected_written = self.writer.reviewed_bytes(
+                validated, group["proposed"], create=group["creating"]
+            )
             try:
-                if not self.approval_function(group["file_display"], group["reason"], group["diff"]):
-                    results.append({"file": group["file_display"], "status": "REJECTED"})
-                    continue
-                self.writer.write_reviewed(group["validated"], group["proposed"], create=group["creating"])
-                results.append({"file": group["file_display"], "status": "APPLIED"})
+                if group["creating"]:
+                    try:
+                        current = safe_read_bytes(target)
+                    except FileNotFoundError:
+                        continue
+                    if current == expected_written:
+                        safe_remove_created_file(target, expected_bytes=expected_written)
+                    else:
+                        raise RuntimeError("Created file no longer matches the batch output.")
+                else:
+                    current = safe_read_bytes(target)
+                    if current == validated.original_bytes:
+                        continue
+                    if current != expected_written:
+                        raise RuntimeError("File no longer matches the batch output.")
+                    safe_write_bytes(
+                        target,
+                        validated.original_bytes,
+                        expected_bytes=expected_written,
+                        create=False,
+                    )
             except Exception as error:
-                # Earlier successful files remain reported; this is per-file
-                # review/commit, not a cross-file filesystem transaction.
-                results.append({"file": group["file_display"], "status": "FAILED", "message": str(error)})
-        return results
+                failures.append(f"{group['file_display']}: {error}")
+        return failures
+
+    def run(self, response, *, expected_sources=None, source_notices=None):
+        from hashlib import sha256
+
+        self.applied_sources = {}
+        edits = self.parser.parse(response)
+        if not edits:
+            raise ValueError("The model returned no edits.")
+
+        groups, skipped = self._stage_groups(edits)
+        # Recheck cached source against the exact snapshot used for staging,
+        # closing the gap between the service's precheck and review.
+        for path, snapshot in (expected_sources or {}).items():
+            group = groups.get(path)
+            if group is None and path in skipped:
+                # No operation for this file will be written, but still verify
+                # its source snapshot to preserve the batch freshness guard.
+                from files.safe_paths import prepare_target, safe_read_bytes
+                target = prepare_target(self.workspace_manager, snapshot.reference)
+                if not snapshot.matches(target, safe_read_bytes(target)):
+                    raise ValueError(f"Source changed before review: {snapshot.reference}. Reattach the file.")
+                continue
+            if group is None or not snapshot.matches(
+                group["validated"].safe_target, group["validated"].original_bytes
+            ):
+                raise ValueError(f"Source changed before review: {snapshot.reference}. Reattach the file.")
+        def outcomes(items):
+            by_path = {group["path"]: item for group, item in zip(staged, items)}
+            for path, operations in skipped.items():
+                item = by_path.get(path)
+                if item is None:
+                    item = {"file": operations[0]["file"], "status": "SKIPPED"}
+                    items.append(item)
+                item["skipped_operations"] = operations
+                item["applied_operations"] = (
+                    len(groups[path]["edits"]) if item["status"] == "APPLIED" else 0
+                )
+            return items
+
+        staged = self._build_staged_reviews(groups, skipped, source_notices) if groups else []
+        if not staged:
+            return outcomes([])
+
+        # Collect every file decision before writing anything. Rejecting one
+        # file rejects the complete batch, including files approved earlier.
+        decisions = []
+        for group in staged:
+            approved = bool(self.approval_function(
+                group["file_display"], group["reason"], group["diff"]
+            ))
+            decisions.append(approved)
+
+        if not all(decisions):
+            return outcomes([
+                {
+                    "file": group["file_display"],
+                    "status": "REJECTED",
+                    "message": "The edit batch was rejected; no files were changed.",
+                }
+                for group in staged
+            ])
+
+        # All files have been approved. Verify every snapshot before the first
+        # write, then roll back earlier writes if a later write fails.
+        try:
+            self._preflight_batch(staged)
+        except Exception as error:
+            return outcomes([
+                {
+                    "file": group["file_display"],
+                    "status": "FAILED",
+                    "message": f"The complete batch was not written. {error}",
+                }
+                for group in staged
+            ])
+        attempted = []
+        try:
+            for group in staged:
+                attempted.append(group)
+                self.writer.write_reviewed(
+                    group["validated"],
+                    group["proposed"],
+                    create=group["creating"],
+                )
+        except Exception as error:
+            rollback_failures = self._rollback_written(attempted)
+            if rollback_failures:
+                detail = "Batch write failed and rollback was incomplete: " + "; ".join(rollback_failures)
+            else:
+                detail = "Batch write failed; all changes from this batch were rolled back."
+            return outcomes([
+                {
+                    "file": group["file_display"],
+                    "status": "FAILED",
+                    "message": f"{detail} Cause: {error}",
+                }
+                for group in staged
+            ])
+
+        # Record the exact reviewed bytes, not whatever happens to be on
+        # disk later. The service verifies this digest before caching it.
+        self.applied_sources = {
+            group["file_display"]: sha256(self.writer.reviewed_bytes(
+                group["validated"], group["proposed"], create=group["creating"]
+            )).hexdigest()
+            for group in staged
+        }
+        return outcomes([
+            {"file": group["file_display"], "status": "APPLIED"}
+            for group in staged
+        ])

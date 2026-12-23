@@ -11,8 +11,10 @@ from dataclasses import dataclass
 from difflib import unified_diff
 from hashlib import sha256
 import logging
+import re
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from urllib.parse import urlsplit
 from threading import Event
 from typing import Callable
 
@@ -24,6 +26,7 @@ from attachments.integration import (
     upload_and_confirm,
 )
 from context.builder import ContextBuilder
+from context.conversation_files import ConversationFiles, capture_snapshot
 from context.session import MemoryContextSession
 from files.context import FileContextBuilder
 from files.edit_prompt import build_edit_prompt
@@ -42,6 +45,7 @@ from attachments.policy import FileKind, estimate_tokens, inline_token_threshold
 from memory.prompts import build_save_prompt
 from memory.saver import MemorySaver
 from memory.registry import MemoryRegistry
+from browser.provider_identity import provider_name_from_url
 from application.command_registry import render_command_help
 from workspace.manager import WorkspaceManager
 from application.contracts import ContextDeliveryChanged
@@ -109,13 +113,101 @@ class GatewayService:
             approval_function=self.request_edit_approval,
         )
         self.edit_mode = False
-        self.edit_protocol_sent = False
+        self.edit_protocol_sent = False  # Compatibility/status flag; cadence uses the request counter.
+        self.edit_request_count = 0
+        self._edit_context_fingerprint = self._current_edit_context_identity()
+        self._conversation_file_cache = ConversationFiles()
         self._publish_memory_status()
         self._publish_workspace_status()
 
     def replace_chat(self, chat) -> None:
-        """Attach a newly connected BrowserChat without resetting local sessions."""
+        """Attach a browser chat and refresh edit instructions if its context changed."""
+        previous = getattr(self, "_edit_context_fingerprint", None)
         self.chat = chat
+        current = self._current_edit_context_identity()
+        self._conversation_files().sync(current)
+        if chat is None or current is None:
+            if previous is not None or getattr(self, "edit_request_count", 0):
+                self._reset_edit_prompt_state()
+            self._edit_context_fingerprint = None
+            return
+        if previous is None:
+            # A reconnect after losing the page context starts a fresh prompt
+            # window even when the browser happens to reopen the same URL.
+            if getattr(self, "edit_request_count", 0):
+                self._reset_edit_prompt_state()
+        elif current != previous:
+            self._reset_edit_prompt_state()
+        self._edit_context_fingerprint = current
+
+    def _current_edit_context_identity(self):
+        """Best-effort provider/conversation/model identity for prompt refreshes."""
+        chat = getattr(self, "chat", None)
+        page = getattr(chat, "page", None)
+        try:
+            url = getattr(page, "url", "") if page is not None else ""
+        except Exception:
+            return None
+        if not url:
+            return None
+
+        provider = provider_name_from_url(url)
+        path = urlsplit(url).path or "/"
+        conversation = path.rstrip("/") or "/"
+        for pattern in (r"/c/([^/]+)", r"/chat/([^/]+)", r"/app/([^/]+)"):
+            match = re.search(pattern, path, re.IGNORECASE)
+            if match:
+                conversation = match.group(1)
+                break
+
+        try:
+            model = str(
+                getattr(chat, "selected_model", None)
+                or getattr(chat, "model_name", None)
+                or ""
+            ).strip()
+        except Exception:
+            model = ""
+        if not model and page is not None:
+            try:
+                model = page.evaluate(r"""() => {
+                    const nodes = Array.from(document.querySelectorAll('button, [role="button"]'));
+                    const node = nodes.find(el => {
+                        const testId = el.getAttribute('data-testid') || '';
+                        const label = el.getAttribute('aria-label') || '';
+                        const title = el.getAttribute('title') || '';
+                        return /model/i.test(testId) || /model/i.test(label) || /model/i.test(title);
+                    });
+                    return node ? (node.innerText || node.getAttribute('aria-label') || node.title || '')
+                        .replace(/\s+/g, ' ').trim() : '';
+                }""") or ""
+            except Exception:
+                model = ""
+        return provider, conversation, str(model).strip()
+
+    def _reset_edit_prompt_state(self) -> None:
+        self.edit_request_count = 0
+        self.edit_protocol_sent = False
+
+    def _conversation_files(self):
+        cache = getattr(self, "_conversation_file_cache", None)
+        if cache is None:
+            cache = self._conversation_file_cache = ConversationFiles()
+        return cache
+
+    def _sync_edit_context_identity(self) -> None:
+        current = self._current_edit_context_identity()
+        if current is None:
+            return
+        previous = getattr(self, "_edit_context_fingerprint", None)
+        if previous is not None and current != previous:
+            self._reset_edit_prompt_state()
+        self._edit_context_fingerprint = current
+
+    def _should_send_full_edit_protocol(self) -> bool:
+        """Send on request 1, then every fifth request thereafter (6, 11, ...)."""
+        count = max(0, int(getattr(self, "edit_request_count", 0)))
+        return count == 0 or count % 5 == 0
 
     def _capture_notebook_output(self, *values: object) -> None:
         """Capture notebook context instructions for the next UI input dialog."""
@@ -211,18 +303,25 @@ class GatewayService:
                 destination = next((entry for entry in entries if entry["id"] == workspace_id), None)
                 if destination is None or not Path(destination["path"]).is_dir():
                     raise ValueError("Select an existing registered workspace for file creation.")
+                if getattr(self, "target_workspace_id", None) != workspace_id:
+                    self._reset_edit_prompt_state()
                 self.target_workspace_id = workspace_id
                 self.edit_workflow.target_workspace_id = workspace_id
-                self.edit_protocol_sent = False
-                self._notice(f"New files may be proposed in workspace [{workspace_id}] {destination['path']}. Every file requires approval.", title="Edit destination")
+                self._notice(
+                    f"Preferred CREATE workspace [{workspace_id}] {destination['path']}. "
+                    "CREATE may also target any other registered workspace; every file requires approval.",
+                    title="Edit destination",
+                )
             if self.edit_mode:
                 message = "Already in EDIT MODE."
             else:
                 self.edit_mode = True
-                self.edit_protocol_sent = False
+                self._reset_edit_prompt_state()
+                self._sync_edit_context_identity()
                 message = (
-                    "EDIT MODE enabled. Describe the change and reference files with "
-                    "<workspace_id/relative/path>. Use /cancel to leave edit mode."
+                    "EDIT MODE enabled. Reference files with <workspace_id/relative/path>. "
+                    "CREATE may target any registered workspace; every file requires approval. "
+                    "Use /cancel to leave edit mode."
                 )
             from application.contracts import EditModeChanged
             self.emit_event(EditModeChanged(enabled=self.edit_mode))
@@ -232,7 +331,8 @@ class GatewayService:
         if command == "/cancel":
             if self.edit_mode:
                 self.edit_mode = False
-                self.edit_protocol_sent = False
+                self._reset_edit_prompt_state()
+                self._edit_context_fingerprint = self._current_edit_context_identity()
                 self.target_workspace_id = None
                 self.edit_workflow.target_workspace_id = None
                 message = "EDIT MODE disabled."
@@ -262,6 +362,8 @@ class GatewayService:
                 raise ValueError("Usage: /workspace add <directory>")
             path = raw_path.strip('"')
             entry = self.workspace.add_directory(path)
+            if self.edit_mode:
+                self._reset_edit_prompt_state()
             message = f"Workspace directory added: [{entry['id']}] {entry['path']}"
             self._notice(message, title="Workspace")
             self._publish_workspace_status()
@@ -272,6 +374,9 @@ class GatewayService:
             if not raw_id or not raw_id.isdigit():
                 raise ValueError("Usage: /workspace remove <id>")
             removed = self.workspace.remove_directory(int(raw_id))
+            self._conversation_files().forget_workspace(int(raw_id))
+            if self.edit_mode:
+                self._reset_edit_prompt_state()
             message = f"Workspace entry removed: [{removed['id']}] {removed['path']}"
             self._notice(message, title="Workspace")
             self._publish_workspace_status()
@@ -280,6 +385,9 @@ class GatewayService:
         if command == "/workspace clear":
             count = len(self.workspace.list_directories())
             self.workspace.clear()
+            self._conversation_files().sync(None)
+            if self.edit_mode:
+                self._reset_edit_prompt_state()
             message = f"Workspace cleared. {count} director{'y' if count == 1 else 'ies'} removed."
             self._notice(message, title="Workspace")
             self._publish_workspace_status()
@@ -446,6 +554,11 @@ class GatewayService:
             documents=documents,
             max_context_chars=max(0, inline_token_threshold() * 3 - 6000),
         )
+        cache = self._conversation_files()
+        cache.sync(self._current_edit_context_identity())
+        receipt = cache.receipt
+        if receipt:
+            prompt += "\n\n" + receipt
         if estimate_tokens(len(prompt))[1] > inline_token_threshold():
             raise ValueError("The /save destination list exceeds the prompt budget. Reduce eligible memory destinations.")
         policy.assert_unchanged()
@@ -454,20 +567,49 @@ class GatewayService:
         return self._send_prepared_request(
             request_id, prompt, cancel_event, on_state, on_response_start, on_response_change,
             [], [], False, True, save_documents=documents, save_policy=policy,
+            receipt_sent=receipt,
         )
 
     def _target_workspace_context(self):
-        workspace_id = getattr(self, "target_workspace_id", None)
-        if workspace_id is None:
-            return "No CREATE destination has been selected. Only modify explicitly delivered existing files."
-        entry = next((item for item in self.workspace.list_directories() if item["id"] == workspace_id), None)
-        if entry is None:
-            raise ValueError("The selected CREATE workspace was removed; select it again with /edit <id>.")
-        root = Path(entry["path"])
-        if root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction()) or not root.is_dir():
-            raise ValueError("The selected CREATE workspace is unavailable or redirected.")
-        existing = "none" if next(root.iterdir(), None) is None else "present; use only explicitly delivered files as source context"
-        return {"id": workspace_id, "path": str(root.resolve()), "existing_files": existing}
+        """List every registered workspace that may receive an approved CREATE."""
+        entries = self.workspace.list_directories()
+        if not entries:
+            return (
+                "REGISTERED WORKSPACES AVAILABLE FOR CREATE\n"
+                "No workspaces are registered. Do not propose CREATE until a workspace is registered."
+            )
+
+        lines = ["REGISTERED WORKSPACES AVAILABLE FOR CREATE"]
+        preferred_id = getattr(self, "target_workspace_id", None)
+        for entry in entries:
+            root = Path(entry["path"])
+            try:
+                if (
+                    root.is_symlink()
+                    or (hasattr(root, "is_junction") and root.is_junction())
+                    or not root.is_dir()
+                ):
+                    status = "unavailable (not a safe existing directory)"
+                    canonical = str(root)
+                else:
+                    canonical = str(root.resolve(strict=True))
+                    status = "available"
+                    if next(root.iterdir(), None) is None:
+                        status += " (empty workspace; CREATE is allowed)"
+            except OSError:
+                status = "unavailable (cannot inspect directory)"
+                canonical = str(root)
+            preferred = " — preferred workspace" if entry["id"] == preferred_id else ""
+            lines.append(
+                f"- Workspace ID: {entry['id']}{preferred}\n"
+                f"  Canonical root: {canonical}\n"
+                f"  Status: {status}"
+            )
+        lines.append(
+            "CREATE may target any available workspace ID listed above, including multiple IDs in one batch. "
+            "Every created file still requires user approval."
+        )
+        return "\n".join(lines)
 
     def _run_prompt(
         self,
@@ -495,6 +637,14 @@ class GatewayService:
             )
 
         on_state("PREPARING", "Preparing prompt and project context")
+        cache = self._conversation_files()
+        cache.sync(self._current_edit_context_identity())
+        receipt = cache.receipt
+        if self.edit_mode and not save_result:
+            self._sync_edit_context_identity()
+            include_edit_instructions = self._should_send_full_edit_protocol()
+        else:
+            include_edit_instructions = False
         session = getattr(self, "memory_session", None)
         include_memory = not save_result and session is not None and session.should_include_memory()
         eligibility_policy = EligibilityPolicy(self.project_root, self.workspace)
@@ -508,7 +658,9 @@ class GatewayService:
         # Reserve the manifest labels in both notebook and fallback calculations.
         memory_characters = 0
         memory_manifest_reserve = sum(500 + 3 * len(doc.relative_path) for doc in memory_documents)
-        target_workspace = self._target_workspace_context() if self.edit_mode else None
+        # Workspace inventory is part of the same conversation-scoped refresh
+        # as the edit protocol, not part of every model-bound edit request.
+        target_workspace = self._target_workspace_context() if include_edit_instructions else None
 
         attachment_plan = plan_referenced_files(
             prompt,
@@ -518,6 +670,18 @@ class GatewayService:
             trusted_memory_paths=tuple(memory_by_source),
             eligibility_policy=eligibility_policy,
         )
+        # Explicit selection is a fresh delivery attempt, never a cache hit.
+        cache.forget_paths(attachment_plan.paths)
+        snapshots = {}
+        for reference in attachment_plan.references:
+            if reference.kind != FileKind.TEXT:
+                continue
+            try:
+                snapshot = capture_snapshot(self.workspace, reference.raw_reference)
+                snapshots[snapshot.target.path] = snapshot
+            except (OSError, ValueError, RuntimeError):
+                # Unsupported or partial sources retain current-request-only behavior.
+                continue
         if attachment_plan.preflight_issues:
             self._notice("\n".join(attachment_plan.preflight_issues), title="Workspace files", severity="warning")
         if attachment_plan.excluded_references:
@@ -572,10 +736,12 @@ class GatewayService:
             edit_prompt_reserve = max(
                 0,
                 len(build_edit_prompt(
-                    prompt, [], include_instructions=not self.edit_protocol_sent,
+                    prompt, [], include_instructions=include_edit_instructions,
                     target_workspace=target_workspace,
                 )) - len(prompt),
             )
+        if receipt:
+            edit_prompt_reserve += len(receipt) + 2
         notebook_count = sum(
             1 for path in attachment_plan.paths if path.suffix.casefold() == '.ipynb'
         )
@@ -591,11 +757,13 @@ class GatewayService:
                 f"- {document.relative_path}: planned attachment: {staged_name}"
             )
         budget_prompt = prompt
+        if receipt:
+            budget_prompt += "\n\n" + receipt
         if memory_documents:
             budget_prompt += "\n\n" + "\n".join(memory_budget_lines)
         if self.edit_mode:
             budget_prompt = build_edit_prompt(
-                budget_prompt, [], include_instructions=not self.edit_protocol_sent,
+                budget_prompt, [], include_instructions=include_edit_instructions,
                 target_workspace=target_workspace,
             )
         if estimate_tokens(len(budget_prompt))[1] > attachment_plan.token_threshold:
@@ -875,6 +1043,8 @@ class GatewayService:
                     memory_paths={source: doc.relative_path for source, doc in memory_by_source.items()},
                     include_memory=include_memory,
                 )
+                if receipt:
+                    delivery_prompt += "\n\n" + receipt
                 if selected_notebooks:
                     # Include a concise provider-neutral index manifest in
                     # ordinary and edit prompts. Unselected source/output data
@@ -902,7 +1072,7 @@ class GatewayService:
                 if self.edit_mode:
                     final_prompt = build_edit_prompt(
                         delivery_prompt, file_context,
-                        include_instructions=not self.edit_protocol_sent,
+                        include_instructions=include_edit_instructions,
                         target_workspace=target_workspace,
                     )
                 else:
@@ -944,6 +1114,14 @@ class GatewayService:
                 {**source_fingerprints,
                  **{source: delivery.source_sha256 for source, delivery in selected_notebooks.items()}},
                 archive_filename=active_archive.path.name if archive_attached else None,
+                delivery_snapshots=snapshots,
+                selected_paths=attachment_plan.paths,
+                verified_paths=({
+                    record.path.resolve() for record in (upload_report.records if upload_report else ())
+                    if record.status.value == "ATTACHED"
+                } & set(attached_paths)) | set(inline_paths),
+                context_policy=eligibility_policy,
+                receipt_sent=receipt,
             )
 
     def _send_prepared_request(
@@ -952,20 +1130,28 @@ class GatewayService:
         attached_paths, inline_paths, include_memory, save_result,
         notebook_source_fingerprints=None, *, save_documents=(), save_policy=None,
         archive_filename=None,
+        delivery_snapshots=None, selected_paths=(), verified_paths=(),
+        context_policy=None, receipt_sent="",
     ) -> ServiceResult:
         if cancel_event.is_set():
             return ServiceResult(state="CANCELLED", submitted=False)
 
         submitted = False
+        cache = self._conversation_files()
+        start_identity = cache.stable_identity(self._current_edit_context_identity())
+        cache.sync(start_identity)
 
         def state_callback(state: str, message: str | None = None) -> None:
             nonlocal submitted
             if state == "SUBMITTED" and not submitted:
                 submitted = True
+                if receipt_sent and cache.receipt == receipt_sent:
+                    cache.receipt = ""
                 if include_memory:
                     self.memory_session.mark_memory_sent()
                     self._publish_memory_status()
                 if self.edit_mode and not save_result:
+                    self.edit_request_count = getattr(self, "edit_request_count", 0) + 1
                     self.edit_protocol_sent = True
             on_state(state, message)
 
@@ -976,6 +1162,13 @@ class GatewayService:
             on_response_start=on_response_start,
             on_response_change=on_response_change,
         )
+        end_identity = cache.stable_identity(self._current_edit_context_identity())
+        context_changed = start_identity is not None and start_identity != end_identity
+        cache.sync(end_identity)
+        if self.edit_mode and not save_result:
+            current_identity = self._current_edit_context_identity()
+            if current_identity is not None:
+                self._edit_context_fingerprint = current_identity
 
         if state == "COMPLETED":
             if archive_filename and reports_unreadable_archive(result):
@@ -989,17 +1182,43 @@ class GatewayService:
                     from application.contracts import EditReviewResult
                     self.emit_event(EditReviewResult(request_id=request_id, successful=False, message=message))
                 return ServiceResult(state=state, response=result, submitted=submitted)
+            if submitted and not context_changed:
+                for path, snapshot in (delivery_snapshots or {}).items():
+                    if path not in verified_paths:
+                        continue
+                    try:
+                        current = capture_snapshot(self.workspace, snapshot.reference)
+                        if current == snapshot:
+                            cache.remember(snapshot)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
             if save_result:
                 self._save_memory(result, save_documents, save_policy, request_id, cancel_event)
             elif self.edit_mode:
-                from application.contracts import EditReviewResult
+                from application.contracts import EditExplanationReceived, EditReviewResult
+
+                parser = self.edit_workflow.parser
+                explanation = parser.extract_explanation(result)
+                if not parser.contains_edit_block(result):
+                    if explanation:
+                        self.emit_event(EditExplanationReceived(
+                            request_id=request_id,
+                            text=explanation,
+                            is_plain_response=True,
+                        ))
+                    # A normal model answer is not an edit failure. Display it
+                    # as ordinary assistant prose and do not open an approval batch.
+                    return ServiceResult(state=state, response=result, submitted=submitted)
+                if explanation:
+                    self.emit_event(EditExplanationReceived(
+                        request_id=request_id,
+                        text=explanation,
+                        is_plain_response=False,
+                    ))
 
                 try:
-                    # Validate proposal targets against files explicitly delivered
-                    # for this request. An edit targeting an omitted/failed file
-                    # cannot be approved even if a model invents an insert_end
-                    # operation that requires no MATCH. This is checked BEFORE
-                    # the existing diff/approval writer is invoked.
+                    if context_changed:
+                        raise ValueError("Browser conversation or model changed during the request; regenerate the edit.")
                     # Edited notebook sources must not have changed since the
                     # selected cell mapping was generated for this request.
                     from hashlib import sha256
@@ -1013,43 +1232,102 @@ class GatewayService:
                     if not proposed_edits:
                         raise ValueError("The model did not provide a valid edit proposal.")
                     delivered_files = {path.resolve() for path in attached_paths + inline_paths}
+                    selected_files = {path.resolve() for path in selected_paths}
+                    expected_sources = {}
+                    source_notices = {}
+                    local_policy = context_policy
                     for edit in proposed_edits:
                         if edit.operation == "create":
-                            # The workflow validates against the separately
-                            # user-selected registered destination, never refs.
+                            # The validator checks that CREATE resolves inside
+                            # any registered workspace root and does not exist.
                             continue
                         target = self.workspace.resolve_path(edit.file).resolve()
-                        if target not in delivered_files:
+                        if target in delivered_files:
+                            snapshot = (delivery_snapshots or {}).get(target)
+                            if snapshot is not None:
+                                expected_sources[target] = snapshot
+                            continue
+                        if target in selected_files:
                             raise ValueError(
                                 f"Edit target {edit.file} was not delivered by this request; "
                                 "refusing to apply a change to a skipped file."
                             )
-                    # Existing parser/validator/diff/approval writer remains the
-                    # authoritative path for accepted proposals.
+                        # A registered, valid live target is sufficient. A
+                        # missing or stale delivery record never blocks a
+                        # localized edit; its MATCH and final diff are checked
+                        # against the current file instead.
+                        if local_policy is None:
+                            local_policy = EligibilityPolicy(self.project_root, self.workspace)
+                        snapshot, notice = cache.prepare_local_edit(
+                            self.workspace, edit.file, local_policy,
+                        )
+                        expected_sources[target] = snapshot
+                        if notice:
+                            source_notices[target] = notice
+                    # The language-neutral parser, validator, preview and
+                    # approval workflow are authoritative for accepted proposals.
                     self.edit_workflow.target_workspace_id = getattr(self, "target_workspace_id", None)
-                    edit_results = self.edit_workflow.run(result)
+                    edit_results = self.edit_workflow.run(
+                        result, expected_sources=expected_sources, source_notices=source_notices,
+                    )
+                    cache.set_receipt(edit_results)
+                    applied_sources = getattr(self.edit_workflow, "applied_sources", {})
+                    for item in edit_results:
+                        if item["status"] not in {"APPLIED", "FAILED"}:
+                            continue
+                        try:
+                            path = self.workspace.resolve_path(item["file"]).resolve()
+                            cache.forget_paths([path])
+                            # A localized edit to an unverified file does not
+                            # prove that the model knows the rest of the file.
+                            if (item["status"] == "APPLIED" and path not in source_notices
+                                    and isinstance(applied_sources, dict)):
+                                snapshot = capture_snapshot(self.workspace, item["file"])
+                                if (snapshot.digest == applied_sources.get(item["file"])
+                                        and context_policy is not None
+                                        and not context_policy.exclusion_reason(path)):
+                                    context_policy.assert_unchanged()
+                                    cache.remember(snapshot)
+                        except (OSError, ValueError, RuntimeError):
+                            continue
                     summaries = []
+                    skipped_count = 0
                     for item in edit_results:
                         summaries.append(f"{item['file']}: {item['status']}")
                         if item.get("message"):
                             summaries.append(f"  Error for {item['file']}: {item['message']}")
+                        skipped = item.get("skipped_operations", ())
+                        if skipped:
+                            skipped_count += len(skipped)
+                            summaries.append(
+                                f"  {item['applied_operations']} operation(s) applied; {len(skipped)} skipped."
+                            )
+                            for operation in skipped:
+                                summaries.append(
+                                    f"  SKIPPED #{operation['number']} ({operation['operation']}): "
+                                    f"{operation['message']} Anchor: {operation['anchor']}"
+                                )
                     text = "\n".join(summaries) if summaries else "No edit operations were applied."
+                    if skipped_count:
+                        text += "\nSkipped MATCH operations were not applied. Refine the ambiguous or missing anchors to retry them."
                     self.emit_event(EditReviewResult(
                         request_id=request_id,
                         successful=all(item['status'] != 'FAILED' for item in edit_results), message=text,
+                        skipped_operations=skipped_count,
                     ))
                     if cancel_event.is_set():
                         return ServiceResult(state="CANCELLED", response=result, submitted=True)
                 except Exception as error:
+                    cache.set_receipt([])
                     # A transient toast used to swallow these failures. Keep the
                     # precise failure visible in the conversation instead.
                     self.emit_event(EditReviewResult(
                         request_id=request_id,
                         successful=False,
                         message=(
-                            f"No files were approved from this edit proposal: {error}\n"
-                            "Check that the model returned a complete <AI_EDIT> "
-                            "block containing the requested JSON edit operations."
+                            f"No files were changed from this edit proposal: {error}\n"
+                            "Check that the model returned one complete <AI_EDIT> block "
+                            "using CREATE, MATCH with BEFORE/AFTER/REPLACE, or REPLACE_FILE."
                         ),
                     ))
         # Browser-backed failures are converted into typed runtime events by

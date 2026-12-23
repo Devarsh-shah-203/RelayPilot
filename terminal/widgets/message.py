@@ -64,16 +64,24 @@ class ConversationMessage(Vertical):
     }
     """
 
-    def __init__(self, role: str, content: str = "", *, message_id: str | None = None) -> None:
+    def __init__(
+        self,
+        role: str,
+        content: str = "",
+        *,
+        message_id: str | None = None,
+        display_label: str | None = None,
+    ) -> None:
         self.role = role.lower()
         self.raw_content = content
         self.message_id = message_id
+        self.display_label = display_label
         self._markdown_finalized = False
         self._state_label: Static | None = None
         super().__init__(classes=f"message {self.role}")
 
     def compose(self):
-        label = {
+        label = self.display_label or {
             "user": "YOU",
             "assistant": "RELAYPILOT",
             "system": "INFO",

@@ -52,6 +52,11 @@ class SafeTarget:
 
 
 def prepare_target(workspace_manager, reference, *, selected_workspace_id=None, creating=False):
+    """Resolve a file under any registered workspace; CREATE is not selection-bound.
+
+    ``selected_workspace_id`` remains accepted for call compatibility, but the
+    registered-workspace lookup below is the authority for CREATE boundaries.
+    """
     raw = reference.strip()
     if raw.startswith("<") and raw.endswith(">"):
         raw = raw[1:-1].strip()
@@ -60,8 +65,6 @@ def prepare_target(workspace_manager, reference, *, selected_workspace_id=None, 
         raise ValueError("Expected a workspace-relative file reference: <id/path>.")
     workspace_id = int(match.group(1))
     relative = match.group(2)
-    if creating and (selected_workspace_id is None or workspace_id != selected_workspace_id):
-        raise ValueError("CREATE requires the explicitly selected target workspace.")
     if relative.startswith(("/", "\\")) or PureWindowsPath(relative).drive:
         raise ValueError("Absolute and drive-qualified edit paths are not allowed.")
     segments = relative.replace("\\", "/").split("/")
@@ -265,3 +268,41 @@ def safe_write_bytes(target, content, *, expected_bytes=None, create=False):
             stream.truncate()
             stream.flush()
             os.fsync(stream.fileno())
+
+
+def safe_remove_created_file(target, *, expected_bytes):
+    """Remove only a newly created file whose contents still match the batch.
+
+    This is an internal rollback primitive for an approved multi-file batch; it
+    is not exposed as a model-facing DELETE operation.
+    """
+    if not isinstance(expected_bytes, bytes):
+        raise TypeError("Rollback content must be bytes.")
+
+    if os.name == "nt":
+        with _parent(target):
+            descriptor = _leaf(target, None)
+            info = os.fstat(descriptor)
+            identity = _identity(info)
+            with os.fdopen(descriptor, "rb") as stream:
+                if stream.read() != expected_bytes:
+                    raise RuntimeError("Created file changed before batch rollback; refusing to remove it.")
+        current = target.path.lstat()
+        _plain(current, directory=False)
+        if _identity(current) != identity:
+            raise RuntimeError("Created file was replaced before batch rollback; refusing to remove it.")
+        os.unlink(target.path)
+        return
+
+    with _parent(target) as parent:
+        descriptor = _leaf(target, parent)
+        info = os.fstat(descriptor)
+        identity = _identity(info)
+        with os.fdopen(descriptor, "rb") as stream:
+            if stream.read() != expected_bytes:
+                raise RuntimeError("Created file changed before batch rollback; refusing to remove it.")
+        current = os.stat(target.parts[-1], dir_fd=parent, follow_symlinks=False)
+        _plain(current, directory=False)
+        if _identity(current) != identity:
+            raise RuntimeError("Created file was replaced before batch rollback; refusing to remove it.")
+        os.unlink(target.parts[-1], dir_fd=parent)

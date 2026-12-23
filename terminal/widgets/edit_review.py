@@ -164,8 +164,8 @@ class InlineEditReview(Vertical):
         self.decision = approved
         self._hide_controls()
         self.query_one(".edit-decision", Static).update(
-            "Approved — applying validated change…" if approved
-            else "Rejected — no change will be written."
+            "Approved — awaiting all file reviews. No files have been written yet." if approved
+            else "Rejected — the entire batch will be rejected; no files will be written."
         )
 
     def mark_result(self, result: str) -> None:
@@ -214,13 +214,13 @@ class EditReviewActions(Horizontal):
     """
 
     def compose(self):
-        yield Static("Review pending · Apply this change? [y/N]", id="review-actions-label", markup=False)
+        yield Static("Review pending · Approve this file for the batch? [y/N]", id="review-actions-label", markup=False)
         yield Button("Reject", id="reject-edit-button")
         yield Button("Apply change", id="apply-edit-button")
 
     def open_for(self, file_name: str) -> None:
         self.query_one("#review-actions-label", Static).update(
-            f"REVIEW: {file_name}  ·  Apply this change? [y/N]"
+            f"REVIEW: {file_name}  ·  Approve for batch? [y/N]"
         )
         self.display = True
         self.query_one("#reject-edit-button", Button).disabled = False
