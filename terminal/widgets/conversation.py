@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll, Vertical
+from textual.css.query import NoMatches
 from textual.widgets import Static
 
 from terminal.widgets.message import ConversationMessage
 from terminal.widgets.edit_review import InlineEditReview
 from terminal.widgets.context_review import ContextReview
+from terminal.widgets.error_review import ErrorReview
 
 
 class ConversationView(VerticalScroll):
@@ -31,6 +33,30 @@ class ConversationView(VerticalScroll):
                 markup=False,
             )
 
+    async def _remove_welcome(self) -> None:
+        try:
+            welcome = self.query_one("#welcome-panel", Vertical)
+        except NoMatches:
+            return
+        await welcome.remove()
+
+    async def add_diagnostic(
+        self, title: str, text: str, *, request_id: str | None = None,
+        code: str = "", severity: str = "error",
+    ) -> ErrorReview:
+        """Keep a failure in history even if the request never started streaming."""
+        await self._remove_welcome()
+        # Archive and memory failures can arrive as both a notice and a review.
+        last = self.children[-1] if self.children else None
+        if (request_id and isinstance(last, ErrorReview)
+                and last.message_id == request_id and last.raw_content == text
+                and last.code == code):
+            return last
+        review = ErrorReview(title, text, request_id=request_id, code=code, severity=severity)
+        await self.mount(review)
+        self.scroll_end(animate=False)
+        return review
+
     async def add_message(
         self,
         role: str,
@@ -38,12 +64,7 @@ class ConversationView(VerticalScroll):
         *,
         message_id: str | None = None,
     ) -> ConversationMessage:
-        try:
-            welcome = self.query_one("#welcome-panel", Vertical)
-            await welcome.remove()
-        except Exception:
-            # The welcome panel is removed after the first message.
-            pass
+        await self._remove_welcome()
 
         message = ConversationMessage(role, content, message_id=message_id)
         await self.mount(message)

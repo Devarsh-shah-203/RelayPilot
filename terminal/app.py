@@ -149,11 +149,10 @@ class RelayPilotApp(App[None]):
             self.query_one("#connection-label", Static).update("PROVIDER UNKNOWN  ·  BROWSER NOT CONNECTED  ·  CTRL+R TO RETRY")
             status_bar.set_provider_status("Disconnected")
             status_bar.set_request_status("Browser disconnected")
-            self.notify(
-                event.message or "Could not connect to the configured Chrome CDP session. Start the RelayPilot Chrome session and press Ctrl+R.",
-                title="Browser connection failed",
+            await self.query_one(ConversationView).add_diagnostic(
+                "Browser connection failed · Ctrl+R to reconnect",
+                event.message or "Start the RelayPilot Chrome session and press Ctrl+R.",
                 severity="warning",
-                timeout=8,
             )
             return
 
@@ -208,9 +207,15 @@ class RelayPilotApp(App[None]):
                         review.mark_result(results.pop(0))
                     elif not event.successful:
                         review.mark_result("Review failed — no further changes approved.")
-            else:
-                # A malformed proposal has no diff to show. Keep the parser
-                # error visible in the conversation without exposing raw tags.
+            if not event.successful:
+                # Only the validated outcome belongs here, never the streamed protocol.
+                review_error = await self.query_one(ConversationView).add_diagnostic(
+                    f"{review_kind} review failed" if review_ids else f"{review_kind} proposal invalid",
+                    event.message, request_id=event.request_id,
+                )
+                if not review_ids and event.request_id:
+                    self._response_widgets[event.request_id] = review_error
+            elif not review_ids:
                 message = await self._ensure_response_widget(event.request_id)
                 if message is not None:
                     await message.replace_text(event.message)
@@ -220,7 +225,7 @@ class RelayPilotApp(App[None]):
                 for file_statuses in statuses.values()
                 for status in file_statuses
             ) if review_ids else False
-            if review_ids and (not event.successful or batch_rejected or event.skipped_operations):
+            if review_ids and event.successful and (batch_rejected or event.skipped_operations):
                 # Keep batch-wide rejection/rollback outcomes visible below the
                 # per-file cards; a rejected file rejects the complete batch.
                 await self.query_one(ConversationView).add_message("assistant", event.message)
@@ -319,17 +324,12 @@ class RelayPilotApp(App[None]):
         if isinstance(event, RequestFailed):
             self._abandon_pending_review(event.request_id, "Request failed — not applied.")
             message = self._response_widgets.get(event.request_id or "")
-            if message is not None:
-                if event.request_id in self._edit_request_ids:
-                    await message.replace_text(
-                        "Edit request interrupted. The proposal was not applied. "
-                        + (event.message or "Check the browser before retrying.")
-                    )
-                await message.finalize_markdown()
-                if event.submission_uncertain:
-                    await message.mark_interrupted("Outcome uncertain · check the browser before retrying")
-                else:
+            if message is not None and message.role == "assistant":
+                if message.raw_content:
                     await message.mark_interrupted("Request failed · partial response kept")
+                else:
+                    self._response_widgets.pop(event.request_id, None)
+                    await message.remove()
             action_required_codes = {
                 "AUTH_REQUIRED", "RATE_LIMITED", "USER_ACTION_REQUIRED",
                 "NOT_READY", "PROVIDER_NOT_SUPPORTED",
@@ -339,11 +339,14 @@ class RelayPilotApp(App[None]):
                 if event.error_code in action_required_codes
                 else "Request failed"
             )
-            self.notify(
-                event.message,
-                title=event.error_code.replace("_", " ").title(),
-                severity="error",
-                timeout=8,
+            title = "Request failed"
+            if event.submission_uncertain:
+                title = "Submission uncertain · Check Chrome before retrying"
+            elif event.request_id in self._edit_request_ids:
+                kind = "Memory" if event.request_id in self._memory_request_ids else "Edit"
+                title = f"{kind} request failed"
+            await self.query_one(ConversationView).add_diagnostic(
+                title, event.message, request_id=event.request_id, code=event.error_code,
             )
             self._complete_request_progress(event.request_id, "● Failed")
             self._finish_request(event.request_id)
@@ -381,13 +384,11 @@ class RelayPilotApp(App[None]):
             return
 
         if isinstance(event, AttachmentStatusChanged):
-            self.notify(
-                f"{event.file_name}: {event.status}"
-                + (f" · {event.message}" if event.message else ""),
-                title="Attachment",
+            await self._show_notice(AppNotice(
+                request_id=event.request_id, title="Attachment",
+                message=f"{event.file_name}: {event.status}" + (f" · {event.message}" if event.message else ""),
                 severity="information" if event.status == "ATTACHED" else "warning",
-                timeout=5,
-            )
+            ))
             return
 
         if isinstance(event, EditExplanationReceived):
@@ -433,13 +434,7 @@ class RelayPilotApp(App[None]):
             return
 
         if isinstance(event, AppNotice):
-            severity = event.severity if event.severity in {"information", "warning", "error"} else "information"
-            # Inventories and memory lists remain available after a toast closes.
-            if event.title in {"Memory", "Memory save", "Workspace files", "Edit destination", "Archive delivery", "Archive cleanup"}:
-                await self.query_one(ConversationView).add_message(
-                    "assistant", event.message
-                )
-            self.notify(event.message, title=event.title, severity=severity, timeout=7)
+            await self._show_notice(event)
             return
 
         if isinstance(event, CommandCompleted):
@@ -451,8 +446,25 @@ class RelayPilotApp(App[None]):
         if isinstance(event, CommandFailed):
             status_bar.set_request_status("Command failed")
             self._complete_request_progress(event.request_id, "● Command failed")
-            self.notify(event.message, title=event.error_code, severity="error", timeout=7)
+            await self.query_one(ConversationView).add_diagnostic(
+                "Command failed", event.message, request_id=event.request_id, code=event.error_code,
+            )
             self._finish_request(event.request_id)
+
+    async def _show_notice(self, event: AppNotice) -> None:
+        severity = event.severity if event.severity in {"warning", "error"} else "information"
+        conversation = self.query_one(ConversationView)
+        if severity != "information" or len(event.message) > 150 or len(event.message.splitlines()) > 2:
+            await conversation.add_diagnostic(
+                event.title, event.message, severity=severity,
+                request_id=event.request_id or self._active_request_id,
+            )
+        elif event.title in {
+            "Memory", "Memory save", "Workspace files", "Edit destination", "Archive delivery", "Archive cleanup",
+        }:
+            await conversation.add_message("assistant", event.message)
+        else:
+            self.notify(event.message, title=event.title, severity=severity, timeout=7)
 
     @staticmethod
     def _parse_edit_results(message: str) -> dict[str, list[str]]:
@@ -589,7 +601,10 @@ class RelayPilotApp(App[None]):
             # async UI worker has mounted the user bubble and queued the command.
             self.runtime.reserve_request(request_id)
         except Exception as error:
-            self.notify(str(error), title="Could not submit", severity="error", timeout=6)
+            self._edit_request_ids.discard(request_id)
+            self.post_runtime_event(AppNotice(
+                title="Could not submit", message=str(error), severity="error", request_id=request_id,
+            ))
             return
 
         self._active_request_id = request_id
@@ -617,11 +632,13 @@ class RelayPilotApp(App[None]):
             self._edit_request_ids.discard(command.request_id)
             self.runtime.release_reserved_request(command.request_id)
             if message is not None:
-                await message.remove()
+                message.set_request_progress(None)
             composer = self.query_one(PromptInput)
             composer.load_text(prompt)
-            composer.focus()
-            self.notify(str(error), title="Could not submit", severity="error", timeout=6)
+            self.query_one(StatusBar).set_request_status("Could not submit")
+            await self.query_one(ConversationView).add_diagnostic(
+                "Could not submit", str(error), request_id=command.request_id,
+            )
             self._finish_request(command.request_id)
 
     def action_cancel_request(self) -> None:
@@ -671,7 +688,7 @@ class RelayPilotApp(App[None]):
             self.runtime.reconnect()
             self.query_one(StatusBar).set_request_status("Reconnecting…")
         except Exception as error:
-            self.notify(str(error), title="Reconnect failed", severity="error")
+            self.post_runtime_event(AppNotice(title="Reconnect failed", message=str(error), severity="error"))
 
     def action_show_help(self) -> None:
         self.push_screen(HelpScreen())
