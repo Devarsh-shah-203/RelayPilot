@@ -12,6 +12,7 @@ from terminal.widgets.message import ConversationMessage
 # These headings are emitted by the attachment planner. Unknown formats
 # stay intact in one scrollable pane, including multiline provider errors.
 _INVENTORIES = {
+    "LARGEST SELECTED FILES": "Largest files",
     "SELECTED FILES - NONE DELIVERED": "Undelivered files",
     "EXCLUDED SELECTIONS": "Excluded entries",
     "Excluded from selection:": "Excluded entries",

@@ -13,15 +13,71 @@ from attachments.eligibility import RootWorkspace
 from files.safe_paths import prepare_target, _parent, _leaf
 from attachments.integration import UploadDecision
 from attachments.models import AttachmentRecord, AttachmentStatus, UploadReport
-from attachments.policy import FileKind, classify_file
+from attachments.policy import FileKind, bulk_max_bytes, bulk_max_files, classify_file, estimate_tokens
+
+
+class ArchiveBudgetError(ValueError):
+    """A local ZIP request limit failed before any browser upload."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _size_label(size: int) -> str:
+    if size < 1024 * 1024:
+        return f"{size:,} bytes"
+    return f"{size / (1024 * 1024):,.2f} MiB"
+
+
+def check_archive_budget(plan, labels: dict[Path, str], preview: str, *, pending_cells=False):
+    """Check distinct original files plus the exact text sent alongside a successful ZIP."""
+    max_files, max_bytes = bulk_max_files(), bulk_max_bytes()
+    sizes = {path: path.stat().st_size for path in labels}
+    total = sum(sizes.values())
+    tokens = estimate_tokens(len(preview))[1]
+    if len(sizes) > max_files:
+        code = "BULK_COUNT_EXCEEDED"
+        reason = f"Selected {len(sizes):,} files. The limit is {max_files:,}."
+    elif total > max_bytes:
+        code = "BULK_SIZE_EXCEEDED"
+        reason = f"Selected files total {_size_label(total)}, above the {_size_label(max_bytes)} source limit."
+    elif tokens > plan.token_threshold:
+        code = "PROMPT_BUDGET_EXCEEDED"
+        reason = f"The ZIP prompt needs about {tokens:,} tokens, above the {plan.token_threshold:,} token limit."
+    else:
+        return
+
+    lines = [
+        reason,
+        "No files were uploaded and no request was sent.",
+        f"File count      {len(sizes):,} / {max_files:,}  (RELAYPILOT_BULK_MAX_FILES)",
+        f"Source bytes    {total:,} / {max_bytes:,}  (RELAYPILOT_BULK_MAX_BYTES)",
+        f"Prompt tokens   {tokens:,} / {plan.token_threshold:,} estimated"
+        + (" before notebook selection" if pending_cells else "")
+        + "  (RELAYPILOT_INLINE_TOKEN_THRESHOLD)",
+    ]
+    if total > max_bytes:
+        lines.append("LARGEST SELECTED FILES")
+        for path in sorted(sizes, key=sizes.get, reverse=True)[:5]:
+            lines.append(f"- {_size_label(sizes[path])}  {labels[path]}")
+    lines.append("SELECTED FILES - NONE DELIVERED")
+    lines.extend(f"- {label}: not delivered" for label in labels.values())
+    if plan.excluded_references:
+        lines.append("EXCLUDED SELECTIONS")
+        lines.extend(f"- {item.reference}: {item.reason}" for item in plan.excluded_references)
+    raise ArchiveBudgetError(code, "\n".join(lines))
 
 
 def archive_sources(upload_paths, upload_to_original, plan, memories):
+    refs_by_path = {}
+    for ref in plan.references:
+        refs_by_path.setdefault(ref.path.resolve(), []).append(ref)
     result = []
     for payload in upload_paths:
         payload = Path(payload).resolve()
         original = upload_to_original.get(payload, payload)
-        refs = [ref for ref in plan.references if ref.path.resolve() == original]
+        refs = refs_by_path.get(original, ())
         aliases = tuple(dict.fromkeys(
             f"<{label}>" for ref in refs
             for label in (ref.raw_reference, ref.source_reference) if label

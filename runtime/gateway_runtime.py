@@ -45,6 +45,7 @@ from application.contracts import (
     UserInputRequested,
     WorkspaceStatusChanged,
 )
+from application.archive_delivery import ArchiveBudgetError
 from application.gateway_service import GatewayService, ServiceResult
 from application.request_state import InvalidRequestTransition, RequestStateMachine
 from application.response_store import ResponseSequenceGap, ResponseStore
@@ -487,7 +488,7 @@ class GatewayRuntime:
 
         except Exception as error:
             logger.exception("Request %s failed inside GatewayRuntime", request_id)
-            error_code = type(error).__name__
+            error_code = error.code if isinstance(error, ArchiveBudgetError) else type(error).__name__
             error_message = str(error)
             if isinstance(error, FileNotFoundError) and error_message.startswith("Referenced file does not exist: "):
                 error_code = "FILE_NOT_FOUND"

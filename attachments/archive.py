@@ -20,6 +20,8 @@ from .eligibility import RootWorkspace, _plain_path, _signature
 from .policy import bulk_max_bytes, bulk_max_files, classify_file, FileKind
 
 ZIP_THRESHOLD = 5
+# Budget previews and staged archives must use the same filename length.
+ARCHIVE_NAME_FORMAT = "relaypilot-context-{:.16}.zip"
 # Recognize both old leases and the shorter, human-readable new names.
 _OWNED_NAME = re.compile(r"(?:upload-[0-9a-f]{32}|relaypilot-context-[0-9a-f]{16})\.zip\Z")
 _ACTIVE_ARCHIVES = {}
@@ -292,7 +294,7 @@ def stage_archive(project_root, sources, *, eligibility_policy=None, warn=None):
     if max(original_size, payload_size) > maximum_bytes:
         raise ValueError(f"ZIP candidate has {original_size} source bytes and {payload_size} prepared bytes; RELAYPILOT_BULK_MAX_BYTES={maximum_bytes}. Narrow the selection.")
     root = Path(project_root).absolute()
-    filename = f"relaypilot-context-{uuid4().hex[:16]}.zip"
+    filename = ARCHIVE_NAME_FORMAT.format(uuid4().hex)
     target = prepare_target(RootWorkspace(root), "1/.relaypilot/dump/" + filename, selected_workspace_id=1, creating=True)
     marker = target.path.with_name(filename + ".lease")
     marker_identity = None

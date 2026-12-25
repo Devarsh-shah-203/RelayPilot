@@ -36,9 +36,9 @@ from files.notebook_delivery import NotebookPreparationService, NotebookSelectio
 from attachments.models import AttachmentRecord, UploadReport
 from attachments.manager import request_upload_limit_reason
 from attachments.eligibility import EligibilityPolicy, initialize_pilotignore
-from attachments.archive import stage_archive, cleanup_abandoned_archives
+from attachments.archive import ARCHIVE_NAME_FORMAT, stage_archive, cleanup_abandoned_archives
 from application.archive_delivery import (
-    archive_sources, archive_inline_payloads, expand_archive_decision,
+    archive_sources, archive_inline_payloads, expand_archive_decision, check_archive_budget,
     reports_unreadable_archive, source_fingerprint,
 )
 from attachments.policy import FileKind, estimate_tokens, inline_token_threshold
@@ -670,6 +670,95 @@ class GatewayService:
             trusted_memory_paths=tuple(memory_by_source),
             eligibility_policy=eligibility_policy,
         )
+        selected_labels = {}
+        for reference in attachment_plan.references:
+            selected_labels.setdefault(reference.path.resolve(), reference.raw_reference)
+        for source, document in memory_by_source.items():
+            selected_labels[source] = document.relative_path
+
+        def render_prompt(file_context, notebooks, **delivery):
+            # Both the preview and the final verified delivery use this renderer.
+            delivery_prompt = build_delivery_prompt(
+                prompt, attachment_plan,
+                memory_paths={source: doc.relative_path for source, doc in memory_by_source.items()},
+                include_memory=include_memory, **delivery,
+            )
+            if receipt:
+                delivery_prompt += "\n\n" + receipt
+            if notebooks:
+                # Include a concise provider-neutral index manifest in
+                # ordinary and edit prompts. Unselected source/output data
+                # is never included. Full mappings are in filtered metadata.
+                origin_lines = [
+                    'NOTEBOOK ORIGINAL CELL MAPPING',
+                    '==============================',
+                    'Notebook attachments are CONTEXT ONLY. For edits, target the original local notebook',
+                    'using original zero-based indices and IDs (not filtered attachment positions).',
+                ]
+                for prepared in notebooks.values():
+                    indices = ','.join(map(str, prepared.selected_indices)) or 'none'
+                    outputs = ','.join(map(str, prepared.output_indices)) or 'none'
+                    reference = prepared.reference
+                    origin_lines.append(
+                        f'- {reference}: selected original indices [{indices}], approved outputs [{outputs}]'
+                    )
+                delivery_prompt += '\n\n' + '\n'.join(origin_lines)
+            if self.edit_mode:
+                return build_edit_prompt(
+                    delivery_prompt, file_context, include_instructions=include_edit_instructions,
+                    target_workspace=target_workspace,
+                )
+            return self.context_builder.build(
+                delivery_prompt, include_memory=False, file_context=file_context,
+            )
+
+        def preflight_archive(notebooks):
+            # The formatter needs member keys only. No archive has been staged
+            # and the preview is never used as evidence of successful delivery.
+            preview = render_prompt(
+                [], notebooks, attached_paths=selected_labels, archive_members=selected_labels,
+                archive_filename=ARCHIVE_NAME_FORMAT.format("0" * 16),
+            )
+            check_archive_budget(
+                attachment_plan, selected_labels, preview,
+                pending_cells=not notebooks and any(p.suffix.casefold() == ".ipynb" for p in selected_labels),
+            )
+
+        use_archive = attachment_plan.use_archive
+        if use_archive:
+            # Avoid full snapshots of large datasets when a local cap already fails.
+            preflight_archive({})
+        else:
+            # Reject a request whose known attachment labels and instructions
+            # already cannot fit before spending provider upload capacity. Final
+            # serialized fallback content is checked again immediately before send.
+            memory_budget_lines = ["PROJECT MEMORY DELIVERY", "======================="]
+            for number, document in enumerate(memory_documents, 1):
+                staged_name = f"memory-{number:03d}-{document.path.name}"
+                memory_budget_lines.append(
+                    f"- {document.relative_path}: planned attachment: {staged_name}"
+                )
+            budget_prompt = prompt
+            if receipt:
+                budget_prompt += "\n\n" + receipt
+            if memory_documents:
+                budget_prompt += "\n\n" + "\n".join(memory_budget_lines)
+            if self.edit_mode:
+                budget_prompt = build_edit_prompt(
+                    budget_prompt, [], include_instructions=include_edit_instructions,
+                    target_workspace=target_workspace,
+                )
+            if estimate_tokens(len(budget_prompt))[1] > attachment_plan.token_threshold:
+                inventory = "\n".join(
+                    f"- {label}: not delivered; complete prompt metadata exceeds inline budget"
+                    for label in selected_labels.values()
+                )
+                raise ValueError(
+                    "Request preflight: the prompt, memory manifest, and edit instructions "
+                    "exceed the inline budget. No files were uploaded and no request was sent.\n"
+                    + inventory
+                )
+
         # Explicit selection is a fresh delivery attempt, never a cache hit.
         cache.forget_paths(attachment_plan.paths)
         snapshots = {}
@@ -697,11 +786,6 @@ class GatewayService:
                 severity="warning",
             )
 
-        selected_labels = {}
-        for reference in attachment_plan.references:
-            selected_labels.setdefault(reference.path.resolve(), reference.raw_reference)
-        for source, document in memory_by_source.items():
-            selected_labels[source] = document.relative_path
 
         def publish_context(stage, *, statuses=None, archive_name=None, attachment_count=0):
             if selected_labels:
@@ -747,35 +831,6 @@ class GatewayService:
         )
         notebook_manifest_reserve = notebook_count * 500
 
-        # Reject a request whose known attachment labels and instructions
-        # already cannot fit before spending provider upload capacity. Final
-        # serialized fallback content is checked again immediately before send.
-        memory_budget_lines = ["PROJECT MEMORY DELIVERY", "======================="]
-        for number, document in enumerate(memory_documents, 1):
-            staged_name = f"memory-{number:03d}-{document.path.name}"
-            memory_budget_lines.append(
-                f"- {document.relative_path}: planned attachment: {staged_name}"
-            )
-        budget_prompt = prompt
-        if receipt:
-            budget_prompt += "\n\n" + receipt
-        if memory_documents:
-            budget_prompt += "\n\n" + "\n".join(memory_budget_lines)
-        if self.edit_mode:
-            budget_prompt = build_edit_prompt(
-                budget_prompt, [], include_instructions=include_edit_instructions,
-                target_workspace=target_workspace,
-            )
-        if estimate_tokens(len(budget_prompt))[1] > attachment_plan.token_threshold:
-            inventory = "\n".join(
-                f"- {label}: not delivered; complete prompt metadata exceeds inline budget"
-                for label in selected_labels.values()
-            )
-            raise ValueError(
-                "Request preflight: the prompt, memory manifest, and edit instructions "
-                "exceed the inline budget. No files were uploaded and no request was sent.\n"
-                + inventory
-            )
 
         with TemporaryDirectory(prefix="relaypilot-context-") as temp_dir, ExitStack() as delivery_stack:
             # Validated .ai sources are snapshotted rather than weakening the
@@ -793,7 +848,6 @@ class GatewayService:
                 staged.write_bytes(payload)
                 memory_uploads[staged.resolve()] = document.path.resolve()
                 memory_payloads[staged.resolve()] = document.content
-            use_archive = len(set(attachment_plan.paths) | set(memory_by_source)) >= 5
             archived_members = {}
             active_archive = None
             archive_attached = False
@@ -873,6 +927,9 @@ class GatewayService:
                     and any(ref.path == path and ref.kind == FileKind.TEXT for ref in attachment_plan.references)
                 ] + list(inline_fallback_payloads)
                 if use_archive and upload_paths:
+                    if selected_notebooks:
+                        # Cell indices and approved outputs are known only after selection.
+                        preflight_archive(selected_notebooks)
                     publish_context("Preparing ZIP")
                     # Fingerprints refer to originals, including the full source
                     # notebook rather than the filtered context copy.
@@ -1032,54 +1089,21 @@ class GatewayService:
                     publish_context(stage, statuses=outcomes,
                                     archive_name=active_archive.path.name if archive_attached else None,
                                     attachment_count=1 if archive_attached else len(attached_paths))
-                delivery_prompt = build_delivery_prompt(
-                    prompt, attachment_plan,
+                # A workspace notebook can be edited while the user is
+                # selecting other files. Abort rather than sending stale
+                # indices to the model.
+                for source, prepared in selected_notebooks.items():
+                    if sha256(source.read_bytes()).hexdigest() != prepared.source_sha256:
+                        raise ValueError(f'Notebook {source.name} changed during selection; please reselect cells.')
+                final_prompt = render_prompt(
+                    file_context, selected_notebooks,
                     attached_paths=attached_paths,
                     inline_paths=inline_paths,
                     omitted_paths=omitted_paths, report=upload_report,
                     display_filenames=filename_overrides,
                     archive_members=archived_members if archive_attached else None,
                     archive_filename=active_archive.path.name if archive_attached else None,
-                    memory_paths={source: doc.relative_path for source, doc in memory_by_source.items()},
-                    include_memory=include_memory,
                 )
-                if receipt:
-                    delivery_prompt += "\n\n" + receipt
-                if selected_notebooks:
-                    # Include a concise provider-neutral index manifest in
-                    # ordinary and edit prompts. Unselected source/output data
-                    # is never included. Full mappings are in filtered metadata.
-                    origin_lines = [
-                        'NOTEBOOK ORIGINAL CELL MAPPING',
-                        '==============================',
-                        'Notebook attachments are CONTEXT ONLY. For edits, target the original local notebook',
-                        'using original zero-based indices and IDs (not filtered attachment positions).',
-                    ]
-                    for source, prepared in selected_notebooks.items():
-                        indices = ','.join(map(str, prepared.selected_indices)) or 'none'
-                        outputs = ','.join(map(str, prepared.output_indices)) or 'none'
-                        reference = prepared.reference
-                        origin_lines.append(
-                            f'- {reference}: selected original indices [{indices}], approved outputs [{outputs}]'
-                        )
-                    delivery_prompt += '\n\n' + '\n'.join(origin_lines)
-                    # A workspace notebook can be edited while the user is
-                    # selecting other files. Abort rather than sending stale
-                    # indices to the model.
-                    for source, prepared in selected_notebooks.items():
-                        if sha256(source.read_bytes()).hexdigest() != prepared.source_sha256:
-                            raise ValueError(f'Notebook {source.name} changed during selection; please reselect cells.')
-                if self.edit_mode:
-                    final_prompt = build_edit_prompt(
-                        delivery_prompt, file_context,
-                        include_instructions=include_edit_instructions,
-                        target_workspace=target_workspace,
-                    )
-                else:
-                    final_prompt = self.context_builder.build(
-                        delivery_prompt, include_memory=False,
-                        file_context=file_context,
-                    )
                 if estimate_tokens(len(final_prompt))[1] > attachment_plan.token_threshold:
                     raise ValueError(
                         'The complete prompt, memory, file context, and edit instructions exceed the inline budget. '

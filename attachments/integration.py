@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
+from attachments.archive import ZIP_THRESHOLD
 from attachments.limits import UploadLimitKind, classify_upload_limit
 from attachments.manager import AttachmentManager, request_upload_limit_reason
 from attachments.models import AttachmentRecord, AttachmentStatus, UploadReport
@@ -93,6 +94,7 @@ class AttachmentPlan:
     token_threshold: int = 12_000
     excluded_references: list[ExcludedReference] = field(default_factory=list)
     preflight_issues: list[str] = field(default_factory=list)
+    use_archive: bool = False
 
     @property
     def inline_fallback_candidates(self) -> list[Path]:
@@ -359,7 +361,10 @@ def plan_referenced_files(
     trusted_memory = {Path(path).expanduser().resolve() for path in trusted_memory_paths}
     threshold = inline_token_threshold()
     if not parsed:
-        return AttachmentPlan(token_threshold=threshold, reason="No workspace file references found.")
+        return AttachmentPlan(
+            token_threshold=threshold, reason="No workspace file references found.",
+            use_archive=len(trusted_memory) >= ZIP_THRESHOLD,
+        )
 
     references: list[ResolvedFileReference] = []
     all_paths: list[Path] = []
@@ -439,17 +444,18 @@ def plan_referenced_files(
             path_kinds[path] = kind
             path_chars[path] = char_count
 
-    # Option B: every eligible explicitly referenced file is offered to the
-    # browser uploader, in normal AND edit mode, regardless of size. A notebook
-    # is also an explicit upload candidate; bulk notebook inclusion remains
-    # disallowed by the safety policy above.
-    #
-    # Inline delivery is strictly opt-in recovery after upload failure. We still
-    # account for the request's own prompt, memory and filename manifest here.
-    metadata_overhead = _request_metadata_overhead(all_paths, references)
-    metadata_overhead += sum(len(item.reference) + len(item.reason) + 40 for item in excluded_references)
+    # Selected registry memory shares the same threshold as workspace files.
+    # ZIP prompts are measured by the gateway with the compact inventory and
+    # current edit protocol. Reserve per-file overhead only for direct delivery
+    # and (independently) inline recovery.
+    use_archive = len(seen_paths | trusted_memory) >= ZIP_THRESHOLD
     local_limit = request_upload_limit_reason(all_paths)
-    if estimate_tokens(len(prompt) + max(0, int(memory_characters)) + metadata_overhead)[1] > threshold:
+    characters = len(prompt) + max(0, int(memory_characters))
+    if not use_archive:
+        metadata_overhead = _request_metadata_overhead(all_paths, references)
+        metadata_overhead += sum(len(item.reference) + len(item.reason) + 40 for item in excluded_references)
+        characters += metadata_overhead
+    if not use_archive and estimate_tokens(characters)[1] > threshold:
         labels = {}
         for reference in references:
             labels.setdefault(reference.path, reference.raw_reference)
@@ -485,6 +491,7 @@ def plan_referenced_files(
         token_threshold=threshold,
         excluded_references=excluded_references,
         preflight_issues=[local_limit] if local_limit else [],
+        use_archive=use_archive,
     )
 
 
